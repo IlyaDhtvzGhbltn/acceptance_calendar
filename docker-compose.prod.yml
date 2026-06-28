@@ -1,0 +1,13 @@
+# Производственный оверрайд поверх docker-compose.yml.
+# Запуск: docker compose -f docker-compose.yml -f docker-compose.prod.yml up --build -d
+# Секреты берутся из .env (не коммитится). Шаблон — .env.example.
+services:
+  postgres:
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+
+  backend:
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ConnectionStrings__DefaultConnection: "Host=postgres;Port=5432;Database=acceptance_system;Username=postgres;Password=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
+      JwtSettings__Secret: ${JWT_SECRET:?set JWT_SECRET in .env (>= 32 chars)}

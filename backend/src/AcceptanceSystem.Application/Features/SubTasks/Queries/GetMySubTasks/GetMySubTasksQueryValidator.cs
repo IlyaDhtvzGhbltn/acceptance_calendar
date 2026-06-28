@@ -1,0 +1,15 @@
+using FluentValidation;
+
+namespace AcceptanceSystem.Application.Features.SubTasks.Queries.GetMySubTasks;
+
+public sealed class GetMySubTasksQueryValidator : AbstractValidator<GetMySubTasksQuery>
+{
+    public GetMySubTasksQueryValidator()
+    {
+        RuleFor(x => x.Page)
+            .GreaterThan(0).WithMessage("Page must be greater than 0.");
+
+        RuleFor(x => x.PageSize)
+            .InclusiveBetween(1, 100).WithMessage("Page size must be between 1 and 100.");
+    }
+}

@@ -1,0 +1,53 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: acceptance-system-db
+    environment:
+      POSTGRES_DB: acceptance_system
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: src/AcceptanceSystem.Web/Dockerfile
+    container_name: acceptance-system-backend
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      ConnectionStrings__DefaultConnection: "Host=postgres;Port=5432;Database=acceptance_system;Username=postgres;Password=postgres"
+      JwtSettings__Secret: "SuperSecretKeyAtLeast256Bits_ChangeInProduction!"
+      JwtSettings__Issuer: "AcceptanceSystem"
+      JwtSettings__Audience: "AcceptanceSystem"
+      JwtSettings__AccessTokenExpirationMinutes: "30"
+      JwtSettings__RefreshTokenExpirationDays: "7"
+      FileStorage__RootPath: "/data/contracts"
+    ports:
+      - "5000:8080"
+    volumes:
+      - acceptance_files:/data/contracts
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: acceptance-system-frontend
+    ports:
+      - "3000:80"
+    depends_on:
+      - backend
+
+volumes:
+  postgres_data:
+  acceptance_files:
