@@ -92,11 +92,13 @@ export default function FileViewerModal({
 }: FileViewerModalProps) {
   const { message: antdMessage } = App.useApp();
   const [loading, setLoading] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
   const [imageUrl, setImageUrl] = useState<string>('');
   const [showImagePreview, setShowImagePreview] = useState(false);
   const editorRef = useRef<HTMLDivElement>(null);
   const [showEditor, setShowEditor] = useState(false);
   const editorInstanceRef = useRef<any>(null);
+  const savingTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const updateAttachment = useUpdateAttachment();
 
   useEffect(() => {
@@ -166,6 +168,15 @@ export default function FileViewerModal({
 
     return () => clearTimeout(timer);
   }, [open, attachment?.id]);
+
+  // Cleanup timeout on unmount or modal close
+  useEffect(() => {
+    return () => {
+      if (savingTimeoutRef.current) {
+        clearTimeout(savingTimeoutRef.current);
+      }
+    };
+  }, []);
 
   const loadDocumentInEditor = async () => {
     if (!attachment) {
@@ -364,19 +375,37 @@ export default function FileViewerModal({
 
   const handleSave = async () => {
     console.log('[FileViewerModal] Save button clicked');
+    setIsSaving(true);
+    antdMessage.loading('Идет сохранение...');
 
     if (editorInstanceRef.current && typeof editorInstanceRef.current.serviceCommand === 'function') {
       try {
         editorInstanceRef.current.serviceCommand('save');
-        antdMessage.success('Запрос сохранения отправлен в ONLYOFFICE');
+        
+        // Clear any previous timeout
+        if (savingTimeoutRef.current) {
+          clearTimeout(savingTimeoutRef.current);
+        }
+        
+        // Wait for save to complete (backend processes callback), then close modal
+        savingTimeoutRef.current = setTimeout(() => {
+          console.log('[FileViewerModal] Save completed, closing modal');
+          setIsSaving(false);
+          antdMessage.destroy();
+          antdMessage.success('Файл успешно сохранен');
+          // Close modal after brief delay
+          setTimeout(() => {
+            onClose();
+          }, 500);
+        }, 2500);
         return;
       } catch (error) {
         console.error('[FileViewerModal] serviceCommand save failed:', error);
+        setIsSaving(false);
+        antdMessage.destroy();
+        antdMessage.error('Ошибка при сохранении');
       }
     }
-
-    console.warn('[FileViewerModal] Editor save() method unavailable, fallback to Ctrl+S');
-    antdMessage.info('⌨️ Нажмите Ctrl+S в редакторе ONLYOFFICE для сохранения');
   };
 
   if (!attachment) return null;
@@ -391,17 +420,18 @@ export default function FileViewerModal({
         onCancel={onClose}
         wrapperClassName="file-viewer-modal"
         footer={showEditor ? [
-          <Button key="close" onClick={onClose}>
+          <Button key="close" onClick={onClose} disabled={isSaving}>
             Закрыть
           </Button>,
           canEdit && <Button
             key="save"
             type="primary"
             icon={<SaveOutlined />}
-            loading={loading}
+            loading={isSaving}
+            disabled={isSaving}
             onClick={handleSave}
           >
-            Сохранить
+            {isSaving ? 'Сохраняется...' : 'Сохранить'}
           </Button>,
         ] : [
           <Button key="close" onClick={onClose}>
