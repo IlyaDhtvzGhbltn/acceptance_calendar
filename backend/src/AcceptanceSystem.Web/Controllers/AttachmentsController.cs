@@ -245,72 +245,112 @@ public class AttachmentsController : ControllerBase
         Console.WriteLine($"[ONLYOFFICE] Callback received: status={callback.Status} ({statusName}), url={(!string.IsNullOrEmpty(callback.Url) ? "HAS FILE" : "NO FILE")}");
         
         // Status codes: 1=editing, 2=mustsave, 3=corrupted, 4=closed, 6=forcesave
-        // If URL is provided, it means there's a file to save (status 4 with changes, 2, or 6)
-        if ((callback.Status == 2 || callback.Status == 6 || callback.Status == 4) && !string.IsNullOrEmpty(callback.Url))
+        if (callback.Status == 2 || callback.Status == 6)
         {
-            Console.WriteLine($"[ONLYOFFICE] ⚡ Processing save: status={statusName}, hasUrl=true");
-            try
+            // MUSTSAVE or FORCESAVE - must have URL to save
+            if (string.IsNullOrEmpty(callback.Url))
             {
-                // OnlyOffice provides the download URL for the edited document in callback.Url.
-                // The URL may reference the internal Docker hostname; rewrite it to localhost:8080
-                // so the backend (running on the host) can download it.
-                var downloadUrl = callback.Url;
-                var uri = new Uri(downloadUrl);
-                var localUrl = new UriBuilder(uri) { Host = "localhost", Port = 8080 }.Uri.ToString();
-                Console.WriteLine($"[ONLYOFFICE] Downloading edited document from: {localUrl}");
-
-                using var httpClient = new HttpClient();
-                var fileResponse = await httpClient.GetAsync(localUrl, ct);
-                if (!fileResponse.IsSuccessStatusCode)
-                {
-                    Console.WriteLine($"[ONLYOFFICE] Failed to download: {fileResponse.StatusCode}");
-                    return Ok(new { error = 1 });
-                }
-
-                var fileBytes = await fileResponse.Content.ReadAsByteArrayAsync(ct);
-                var fileStream = new MemoryStream(fileBytes);
-                var fileLength = (long)fileBytes.Length;
-
-                Console.WriteLine($"[ONLYOFFICE] Downloaded {fileLength} bytes, saving...");
-
-                var result = await _sender.Send(
-                    new UpdateAttachmentCommand(id, fileStream, fileLength), ct);
-
-                if (result.IsSuccess)
-                {
-                    Console.WriteLine($"[ONLYOFFICE] ✓ File saved successfully: {id}");
-                    // Record successful save time for frontend polling
-                    lock (LastSuccessfulSaveTime)
-                    {
-                        LastSuccessfulSaveTime[id] = DateTime.UtcNow;
-                    }
-                    
-                    // Notify frontend if it's waiting for save
-                    lock (PendingSaveLock)
-                    {
-                        if (PendingSaveRequests.TryGetValue(id, out var tcs))
-                        {
-                            Console.WriteLine($"[ONLYOFFICE] → Notifying waiting frontend request for: {id}");
-                            tcs.TrySetResult(true);
-                            PendingSaveRequests.Remove(id);
-                        }
-                    }
-                    
-                    return Ok(new { error = 0 });
-                }
-
-                Console.WriteLine($"[ONLYOFFICE] Save command failed");
+                Console.WriteLine($"[ONLYOFFICE] ⚠️ Status={statusName} but no URL provided - cannot save");
                 return Ok(new { error = 1 });
             }
-            catch (Exception ex)
+
+            Console.WriteLine($"[ONLYOFFICE] ⚡ Processing save: status={statusName}");
+            await SaveFileFromUrl(id, callback.Url, ct);
+            
+            // Notify frontend that save is complete
+            lock (PendingSaveLock)
             {
-                Console.WriteLine($"[ONLYOFFICE] Error: {ex.GetType().Name} - {ex.Message}");
-                return Ok(new { error = 1 });
+                if (PendingSaveRequests.TryGetValue(id, out var tcs))
+                {
+                    Console.WriteLine($"[ONLYOFFICE] → Notifying frontend: save complete");
+                    tcs.TrySetResult(true);
+                    PendingSaveRequests.Remove(id);
+                }
+            }
+            return Ok(new { error = 0 });
+        }
+        else if (callback.Status == 4)
+        {
+            // CLOSED - editing ended
+            Console.WriteLine($"[ONLYOFFICE] 📪 Editor closed (status=4)");
+            
+            if (!string.IsNullOrEmpty(callback.Url))
+            {
+                // If there's a URL, file has changes - save it
+                Console.WriteLine($"[ONLYOFFICE] File has changes, saving...");
+                await SaveFileFromUrl(id, callback.Url, ct);
+            }
+            else
+            {
+                Console.WriteLine($"[ONLYOFFICE] No file URL (no changes made)");
+            }
+            
+            // CRITICAL: Always notify frontend when editor closes (status=4)
+            // This ensures modal closes even if file wasn't changed
+            Console.WriteLine($"[ONLYOFFICE] ✓ Editing complete, notifying frontend");
+            lock (PendingSaveLock)
+            {
+                if (PendingSaveRequests.TryGetValue(id, out var tcs))
+                {
+                    Console.WriteLine($"[ONLYOFFICE] → Waking up waiting frontend");
+                    tcs.TrySetResult(true);
+                    PendingSaveRequests.Remove(id);
+                }
+            }
+            return Ok(new { error = 0 });
+        }
+        else
+        {
+            // Status 1 (EDITING) or other - just acknowledge
+            Console.WriteLine($"[ONLYOFFICE] ℹ Status={statusName} - acknowledged");
+            return Ok(new { error = 0 });
+        }
+    }
+
+    private async Task SaveFileFromUrl(Guid id, string fileUrl, CancellationToken ct)
+    {
+        try
+        {
+            var uri = new Uri(fileUrl);
+            var localUrl = new UriBuilder(uri) { Host = "localhost", Port = 8080 }.Uri.ToString();
+            Console.WriteLine($"[ONLYOFFICE] Downloading from: {localUrl}");
+
+            using var httpClient = new HttpClient();
+            var fileResponse = await httpClient.GetAsync(localUrl, ct);
+            if (!fileResponse.IsSuccessStatusCode)
+            {
+                Console.WriteLine($"[ONLYOFFICE] ✗ Download failed: {fileResponse.StatusCode}");
+                return;
+            }
+
+            var fileBytes = await fileResponse.Content.ReadAsByteArrayAsync(ct);
+            var fileStream = new MemoryStream(fileBytes);
+            var fileLength = (long)fileBytes.Length;
+
+            Console.WriteLine($"[ONLYOFFICE] Downloaded {fileLength} bytes, updating attachment...");
+
+            var result = await _sender.Send(
+                new UpdateAttachmentCommand(id, fileStream, fileLength), ct);
+
+            if (result.IsSuccess)
+            {
+                Console.WriteLine($"[ONLYOFFICE] ✓ File updated successfully: {id}");
+                
+                // Record successful save time
+                lock (LastSuccessfulSaveTime)
+                {
+                    LastSuccessfulSaveTime[id] = DateTime.UtcNow;
+                }
+            }
+            else
+            {
+                Console.WriteLine($"[ONLYOFFICE] ✗ Update command failed");
             }
         }
-
-        Console.WriteLine($"[ONLYOFFICE] ℹ Ignoring - status={statusName} (no file to save)");
-        return Ok(new { error = 0 });
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[ONLYOFFICE] ✗ Error downloading/saving: {ex.GetType().Name} - {ex.Message}");
+        }
     }
 
     // Типизация документа задачи по справочнику комплектности — только МП/Админ.
