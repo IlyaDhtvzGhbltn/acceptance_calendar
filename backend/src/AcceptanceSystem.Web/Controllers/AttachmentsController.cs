@@ -272,4 +272,19 @@ public class AttachmentsController : ControllerBase
         var result = await _sender.Send(new GetAttachmentsByOwnerQuery(ownerType, ownerId), ct);
         return result.ToActionResult();
     }
+
+    private static string? ParseConvertServiceFileUrl(string responseJson)
+    {
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(responseJson);
+            if (doc.RootElement.TryGetProperty("fileUrl", out var fileUrlElement))
+                return fileUrlElement.GetString();
+        }
+        catch
+        {
+            // ignore parse errors
+        }
+        return null;
+    }
 }
