@@ -147,84 +147,51 @@ public class AttachmentsController : ControllerBase
     public async Task<IActionResult> SaveFromOnlyOffice(
         Guid id, [FromBody] OnlyOfficeCallback callback, CancellationToken ct)
     {
-        Console.WriteLine($"[ONLYOFFICE] Callback received: status={callback.Status}, key={callback.Key}");
+        Console.WriteLine($"[ONLYOFFICE] Callback received: status={callback.Status}, key={callback.Key}, url={callback.Url}");
         
-        // Status codes:
-        // 0 = notcreated, 1 = editing, 2 = mustsave, 3 = corrupted, 4 = closed
-        
-        // If status is 2 (mustsave), ONLYOFFICE should have already posted the document to saveUrl.
-        // We only acknowledge the event here and avoid unsupported conversion logic.
-        if (callback.Status == 2)
+        // Status codes: 1=editing, 2=mustsave, 3=corrupted, 4=closed without changes, 6=forcesave
+        if (callback.Status == 2 || callback.Status == 6)
         {
+            if (string.IsNullOrEmpty(callback.Url))
+            {
+                Console.WriteLine("[ONLYOFFICE] No url in callback payload, cannot save");
+                return Ok(new { error = 1 });
+            }
+
             try
             {
-                Console.WriteLine("[ONLYOFFICE] Status 2 received; requesting file export from ONLYOFFICE");
-                var onlyofficeUrl = "http://localhost:8080";
-                var conversionUrl = $"{onlyofficeUrl}/ConvertService.ashx";
-
-                var conversionPayload = new
-                {
-                    @async = false,
-                    url = $"http://host.docker.internal:5273/api/attachments/{id}/download",
-                    outputtype = "docx",
-                    filetype = "docx",
-                    key = callback.Key
-                };
-
-                Console.WriteLine($"[ONLYOFFICE] Requesting document export from ONLYOFFICE: {conversionUrl}");
+                // OnlyOffice provides the download URL for the edited document in callback.Url.
+                // The URL may reference the internal Docker hostname; rewrite it to localhost:8080
+                // so the backend (running on the host) can download it.
+                var downloadUrl = callback.Url;
+                var uri = new Uri(downloadUrl);
+                var localUrl = new UriBuilder(uri) { Host = "localhost", Port = 8080 }.Uri.ToString();
+                Console.WriteLine($"[ONLYOFFICE] Downloading edited document from: {localUrl}");
 
                 using var httpClient = new HttpClient();
-                using var jsonContent = new StringContent(
-                    System.Text.Json.JsonSerializer.Serialize(conversionPayload),
-                    System.Text.Encoding.UTF8,
-                    "application/json"
-                );
-
-                var conversionResponse = await httpClient.PostAsync(conversionUrl, jsonContent, ct);
-                var responseText = await conversionResponse.Content.ReadAsStringAsync(ct);
-                Console.WriteLine($"[ONLYOFFICE] Conversion response: {responseText}");
-
-                if (conversionResponse.IsSuccessStatusCode)
+                var fileResponse = await httpClient.GetAsync(localUrl, ct);
+                if (!fileResponse.IsSuccessStatusCode)
                 {
-                    var fileUrl = ParseConvertServiceFileUrl(responseText);
-                    if (!string.IsNullOrEmpty(fileUrl))
-                    {
-                        var fileResponse = await httpClient.GetAsync(fileUrl, ct);
-                        if (fileResponse.IsSuccessStatusCode)
-                        {
-                            using var fileStream = await fileResponse.Content.ReadAsStreamAsync(ct);
-                            var fileLength = fileResponse.Content.Headers.ContentLength ?? fileStream.Length;
-
-                            Console.WriteLine($"[ONLYOFFICE] Exported document: {fileLength} bytes");
-
-                            var result = await _sender.Send(
-                                new UpdateAttachmentCommand(id, fileStream, fileLength), ct);
-
-                            if (result.IsSuccess)
-                            {
-                                Console.WriteLine($"[ONLYOFFICE] File saved successfully: {id}");
-                                return Ok(new { error = 0 });
-                            }
-                        }
-                    }
+                    Console.WriteLine($"[ONLYOFFICE] Failed to download: {fileResponse.StatusCode}");
+                    return Ok(new { error = 1 });
                 }
 
-                if (!string.IsNullOrEmpty(callback.ChangesUrl))
-                {
-                    Console.WriteLine($"[ONLYOFFICE] Export failed, using changesUrl as fallback");
-                    var fileResponse = await httpClient.GetAsync(callback.ChangesUrl, ct);
-                    if (fileResponse.IsSuccessStatusCode)
-                    {
-                        using var fileStream = await fileResponse.Content.ReadAsStreamAsync(ct);
-                        var fileLength = fileResponse.Content.Headers.ContentLength ?? fileStream.Length;
-                        var result = await _sender.Send(
-                            new UpdateAttachmentCommand(id, fileStream, fileLength), ct);
+                var fileBytes = await fileResponse.Content.ReadAsByteArrayAsync(ct);
+                var fileStream = new MemoryStream(fileBytes);
+                var fileLength = (long)fileBytes.Length;
 
-                        if (result.IsSuccess)
-                            return Ok(new { error = 0 });
-                    }
+                Console.WriteLine($"[ONLYOFFICE] Downloaded {fileLength} bytes, saving...");
+
+                var result = await _sender.Send(
+                    new UpdateAttachmentCommand(id, fileStream, fileLength), ct);
+
+                if (result.IsSuccess)
+                {
+                    Console.WriteLine($"[ONLYOFFICE] File saved successfully: {id}");
+                    return Ok(new { error = 0 });
                 }
 
+                Console.WriteLine($"[ONLYOFFICE] Save command failed");
                 return Ok(new { error = 1 });
             }
             catch (Exception ex)
@@ -273,18 +240,4 @@ public class AttachmentsController : ControllerBase
         return result.ToActionResult();
     }
 
-    private static string? ParseConvertServiceFileUrl(string responseJson)
-    {
-        try
-        {
-            using var doc = System.Text.Json.JsonDocument.Parse(responseJson);
-            if (doc.RootElement.TryGetProperty("fileUrl", out var fileUrlElement))
-                return fileUrlElement.GetString();
-        }
-        catch
-        {
-            // ignore parse errors
-        }
-        return null;
-    }
 }

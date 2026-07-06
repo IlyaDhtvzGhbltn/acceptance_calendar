@@ -152,7 +152,12 @@ export default function FileViewerModal({
       return;
     }
 
-    console.log('[FileViewerModal] Modal opened, loading document:', attachment.originalName);
+    console.log('[FileViewerModal] Modal opened:', {
+      attachment: attachment.originalName,
+      canEdit: canEdit,
+      ownerId: attachment.ownerId,
+      isEditableFormat: isEditableFormat(attachment.originalName),
+    });
 
     // Small delay to ensure DOM is ready
     const timer = setTimeout(() => {
@@ -263,7 +268,7 @@ export default function FileViewerModal({
       });
 
       const config = {
-        type: 'embedded',
+        type: 'desktop',
         document: {
           fileType: ext,
           key: `${attachment.id}-${Date.now()}`,
@@ -277,13 +282,12 @@ export default function FileViewerModal({
         documentType: docType,
         editorConfig: {
           mode: canEditFile ? 'edit' : 'view',
-          coEditing: 'disabled' as any,
           user: {
             id: 'local-user',
             name: 'User',
           },
           customization: {
-            autosave: 'disabled',
+            autosave: false,
             comments: false,
             toolbar: true,
             hideRightMenu: false,
@@ -291,9 +295,6 @@ export default function FileViewerModal({
             chat: false,
           },
           callbackUrl: `${onlyofficeBackendUrl}/api/attachments/${attachment.id}/callback`,
-          embedded: {
-            saveUrl: `${onlyofficeBackendUrl}/api/attachments/${attachment.id}/save`,
-          },
         },
         events: {
           onDocumentReady: () => {
