@@ -5,6 +5,7 @@ import {
   uploadAttachment,
   deleteAttachment,
   setAttachmentDocumentType,
+  updateAttachment,
 } from '../api/attachments';
 import type { AttachmentOwnerType, FileKind } from '../api/types';
 import { queryKeys } from '../constants/queryKeys';
@@ -88,6 +89,21 @@ export function useSetAttachmentDocumentType() {
         queryKey: queryKeys.attachments.byOwner('Task', variables.taskId),
       });
       // Панель «Файлы» читает ленту цепочки — её тоже обновляем после смены типа.
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.tasks.chainFiles(variables.taskId),
+      });
+    },
+  });
+}
+
+// Update an existing attachment with a new file version
+export function useUpdateAttachment() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: (params: { id: string; file: File; taskId: string }) =>
+      updateAttachment(params.id, params.file),
+    onSuccess: (_data, variables) => {
       queryClient.invalidateQueries({
         queryKey: queryKeys.tasks.chainFiles(variables.taskId),
       });

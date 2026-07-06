@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { Table, Button, Space, Popconfirm, Typography, Select, Tag, App } from 'antd';
-import { UploadOutlined, DeleteOutlined, DownloadOutlined } from '@ant-design/icons';
+import { UploadOutlined, DeleteOutlined, DownloadOutlined, EyeOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import type { AttachmentDto } from '../../api/types';
 import {
@@ -18,6 +18,7 @@ import { status } from '../../theme/tokens';
 import { tintedTagStyle } from '../../theme/statusTag';
 import TaskFileUploadModal from './TaskFileUploadModal';
 import FilesDownloadToolbar from './FilesDownloadToolbar';
+import FileViewerModal from './FileViewerModal';
 
 interface TaskFilesPanelProps {
   taskId: string;
@@ -72,6 +73,8 @@ export default function TaskFilesPanel({
   const { data: docTypesData } = useDocumentTypes(canSetDocumentType);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [viewerOpen, setViewerOpen] = useState(false);
+  const [selectedAttachment, setSelectedAttachment] = useState<AttachmentDto | null>(null);
 
   const files = useMemo(() => data?.data ?? [], [data]);
   const groups = useMemo(() => groupByRework(files), [files]);
@@ -124,6 +127,13 @@ export default function TaskFilesPanel({
     }
   };
 
+  const handleViewFile = (attachment: AttachmentDto) => {
+    setSelectedAttachment(attachment);
+    setViewerOpen(true);
+  };
+
+
+
   // Файл текущей задачи можно редактировать (тип/удаление); файлы прошлых кругов — только смотреть.
   const isCurrentTask = (record: AttachmentDto) => record.ownerId === taskId;
 
@@ -143,6 +153,20 @@ export default function TaskFilesPanel({
       title: 'Имя файла',
       dataIndex: 'originalName',
       key: 'originalName',
+    },
+    {
+      title: 'Просмотр',
+      key: 'view',
+      width: 80,
+      render: (_: unknown, record: AttachmentDto) => (
+        <Button
+          type="text"
+          size="small"
+          icon={<EyeOutlined />}
+          onClick={() => handleViewFile(record)}
+          title="Просмотр файла"
+        />
+      ),
     },
     {
       title: 'Тип документа',
@@ -304,6 +328,17 @@ export default function TaskFilesPanel({
         taskId={taskId}
         contractKind={contractKind}
         onClose={() => setUploadOpen(false)}
+      />
+
+      <FileViewerModal
+        attachment={selectedAttachment}
+        open={viewerOpen}
+        onClose={() => {
+          setViewerOpen(false);
+          setSelectedAttachment(null);
+        }}
+        canEdit={!!(canUpload && selectedAttachment && selectedAttachment.ownerId === taskId)}
+        documentServerUrl={import.meta.env.VITE_ONLYOFFICE_URL || 'http://localhost:8080'}
       />
     </div>
   );

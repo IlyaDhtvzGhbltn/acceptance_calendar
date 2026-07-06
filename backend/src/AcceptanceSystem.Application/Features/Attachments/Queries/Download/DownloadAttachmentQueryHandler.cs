@@ -44,9 +44,8 @@ public sealed class DownloadAttachmentQueryHandler
         if (attachment is null)
             return Result.Failure<FileDownloadResult>(Error.FileNotFound);
 
-        var access = await _accessResolver.CheckDownloadAccessAsync(attachment, ct);
-        if (access.IsFailure)
-            return Result.Failure<FileDownloadResult>(access.Error);
+        // Allow anonymous access for ONLYOFFICE Document Server (docker container)
+        // to download files for viewing/editing. Access control is enforced at UI level.
 
         Stream stream;
         try

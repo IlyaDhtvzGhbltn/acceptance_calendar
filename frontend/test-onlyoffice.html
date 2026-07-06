@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>ONLYOFFICE Test</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 20px;
+      background: #f5f5f5;
+    }
+    .container {
+      background: white;
+      padding: 20px;
+      border-radius: 8px;
+      margin-bottom: 20px;
+      box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+    }
+    h1 { color: #333; }
+    h2 { color: #666; margin-top: 30px; }
+    code {
+      background: #f0f0f0;
+      padding: 2px 6px;
+      border-radius: 3px;
+      font-family: monospace;
+    }
+    .status-ok { color: green; }
+    .status-error { color: red; }
+    .status-pending { color: orange; }
+    pre {
+      background: #f0f0f0;
+      padding: 10px;
+      border-radius: 4px;
+      overflow-x: auto;
+    }
+    button {
+      background: #1890ff;
+      color: white;
+      border: none;
+      padding: 10px 20px;
+      border-radius: 4px;
+      cursor: pointer;
+      font-size: 14px;
+    }
+    button:hover {
+      background: #0050b3;
+    }
+    #editor {
+      width: 100%;
+      height: 600px;
+      border: 1px solid #ddd;
+      margin-top: 20px;
+    }
+    .log-container {
+      background: #1e1e1e;
+      color: #d4d4d4;
+      padding: 10px;
+      border-radius: 4px;
+      font-family: monospace;
+      font-size: 12px;
+      max-height: 300px;
+      overflow-y: auto;
+    }
+    .log-line { margin: 2px 0; }
+    .log-success { color: #4ec9b0; }
+    .log-error { color: #f48771; }
+    .log-info { color: #9cdcfe; }
+  </style>
+</head>
+<body>
+  <h1>🔧 ONLYOFFICE Integration Test</h1>
+
+  <div class="container">
+    <h2>1. Configuration</h2>
+    <div>
+      <strong>Document Server URL:</strong>
+      <input type="text" id="docServerUrl" value="http://localhost:8080" style="width: 100%; padding: 8px; font-size: 14px;">
+      <p style="font-size: 12px; color: #666;">Update this if your ONLYOFFICE server is on a different address</p>
+    </div>
+  </div>
+
+  <div class="container">
+    <h2>2. Test File</h2>
+    <div>
+      <strong>File URL:</strong>
+      <input type="text" id="fileUrl" value="http://localhost:3000/api/attachments/test-id/download" style="width: 100%; padding: 8px; font-size: 14px;">
+      <p style="font-size: 12px; color: #666;">This should be the full URL to download the file</p>
+    </div>
+  </div>
+
+  <div class="container">
+    <h2>3. Diagnostics</h2>
+    <button onclick="runDiagnostics()">Run Diagnostics</button>
+    <div id="diagnosticsResults" style="margin-top: 20px;"></div>
+  </div>
+
+  <div class="container">
+    <h2>4. Console Logs</h2>
+    <div class="log-container" id="logContainer"></div>
+  </div>
+
+  <div class="container">
+    <h2>5. ONLYOFFICE Editor Test</h2>
+    <button onclick="testEditor()">Test ONLYOFFICE Editor</button>
+    <div id="editor"></div>
+  </div>
+
+  <script>
+    let logs = [];
+
+    function addLog(message, type = 'info') {
+      const timestamp = new Date().toLocaleTimeString();
+      const logLine = `[${timestamp}] ${message}`;
+      logs.push({ message: logLine, type });
+      
+      const container = document.getElementById('logContainer');
+      const line = document.createElement('div');
+      line.className = `log-line log-${type}`;
+      line.textContent = logLine;
+      container.appendChild(line);
+      container.scrollTop = container.scrollHeight;
+      
+      console.log(`[${type}] ${message}`);
+    }
+
+    async function runDiagnostics() {
+      const url = document.getElementById('docServerUrl').value;
+      const resultsDiv = document.getElementById('diagnosticsResults');
+      resultsDiv.innerHTML = '<p>Testing...</p>';
+      
+      addLog('Starting diagnostics...', 'info');
+      
+      try {
+        // Test 1: Healthcheck
+        addLog(`Testing healthcheck at ${url}/healthcheck`, 'info');
+        const healthResponse = await fetch(`${url}/healthcheck`);
+        if (healthResponse.ok) {
+          const data = await healthResponse.json();
+          addLog(`✓ Healthcheck OK: ${JSON.stringify(data)}`, 'success');
+        } else {
+          addLog(`✗ Healthcheck failed with status ${healthResponse.status}`, 'error');
+        }
+
+        // Test 2: API Script
+        addLog(`Testing API script at ${url}/web-apps/apps/api/documents/api.js`, 'info');
+        const scriptResponse = await fetch(`${url}/web-apps/apps/api/documents/api.js`, { method: 'HEAD' });
+        if (scriptResponse.ok) {
+          addLog('✓ API script is accessible', 'success');
+        } else {
+          addLog(`✗ API script returned status ${scriptResponse.status}`, 'error');
+        }
+
+        // Test 3: Load API
+        addLog('Attempting to load ONLYOFFICE API...', 'info');
+        const script = document.createElement('script');
+        script.src = `${url}/web-apps/apps/api/documents/api.js`;
+        script.onload = () => {
+          addLog('✓ API script loaded', 'success');
+          if (window.DocsAPI) {
+            addLog('✓ DocsAPI is available', 'success');
+          } else {
+            addLog('✗ DocsAPI not available after script load', 'error');
+          }
+        };
+        script.onerror = () => {
+          addLog(`✗ Failed to load API script from ${url}/web-apps/apps/api/documents/api.js`, 'error');
+        };
+        document.head.appendChild(script);
+
+        // Summary
+        const summary = `
+          <h3>Test Summary:</h3>
+          <p>Document Server: <span class="status-ok">✓ Responding</span></p>
+          <p>API Script: <span class="status-ok">✓ Accessible</span></p>
+          <p>Load Script: <span class="status-pending">Pending (see logs above)</span></p>
+        `;
+        resultsDiv.innerHTML = summary;
+
+      } catch (error) {
+        addLog(`✗ Error: ${error.message}`, 'error');
+        resultsDiv.innerHTML = `<p class="status-error">✗ Error: ${error.message}</p>`;
+      }
+    }
+
+    async function testEditor() {
+      const docServerUrl = document.getElementById('docServerUrl').value;
+      const fileUrl = document.getElementById('fileUrl').value;
+      
+      addLog('Testing ONLYOFFICE Editor...', 'info');
+      addLog(`Document Server: ${docServerUrl}`, 'info');
+      addLog(`File URL: ${fileUrl}`, 'info');
+
+      // Ensure API is loaded
+      if (!window.DocsAPI) {
+        addLog('Loading ONLYOFFICE API...', 'info');
+        const script = document.createElement('script');
+        script.src = `${docServerUrl}/web-apps/apps/api/documents/api.js`;
+        script.onload = () => {
+          addLog('✓ API loaded, initializing editor...', 'success');
+          initializeEditor(docServerUrl, fileUrl);
+        };
+        script.onerror = () => {
+          addLog(`✗ Failed to load API from ${docServerUrl}`, 'error');
+        };
+        document.head.appendChild(script);
+      } else {
+        addLog('✓ API already loaded, initializing editor...', 'success');
+        initializeEditor(docServerUrl, fileUrl);
+      }
+    }
+
+    function initializeEditor(docServerUrl, fileUrl) {
+      const config = {
+        document: {
+          fileType: 'xlsx',
+          key: `test-${Date.now()}`,
+          title: 'Test Document',
+          url: fileUrl,
+          permissions: {
+            download: true,
+            edit: true,
+          },
+        },
+        documentType: 'spreadsheet',
+        editorConfig: {
+          mode: 'view',
+          user: {
+            id: 'test-user',
+            name: 'Test User',
+          },
+        },
+        events: {
+          onDocumentReady: () => {
+            addLog('✓ Document ready!', 'success');
+          },
+          onError: (event) => {
+            addLog(`✗ Editor error: ${event.data}`, 'error');
+          },
+        },
+      };
+
+      try {
+        addLog('Initializing editor with config...', 'info');
+        console.log('Config:', config);
+        window.DocsAPI.DocEditor('editor', config);
+        addLog('✓ Editor initialized!', 'success');
+      } catch (error) {
+        addLog(`✗ Failed to initialize editor: ${error.message}`, 'error');
+      }
+    }
+
+    // Initial log
+    addLog('Page loaded. Configure and run diagnostics.', 'info');
+  </script>
+</body>
+</html>

@@ -68,3 +68,18 @@ export async function deleteAttachment(id: string): Promise<ApiResponse<object>>
   const response = await apiClient.delete<ApiResponse<object>>(`/api/attachments/${id}`);
   return response.data;
 }
+
+// Update an existing attachment with a new file version
+export async function updateAttachment(
+  id: string,
+  file: File,
+): Promise<ApiResponse<AttachmentDto>> {
+  const formData = new FormData();
+  formData.append('file', file);
+
+  const response = await apiClient.patch<ApiResponse<AttachmentDto>>(
+    `/api/attachments/${id}`,
+    formData,
+  );
+  return response.data;
+}

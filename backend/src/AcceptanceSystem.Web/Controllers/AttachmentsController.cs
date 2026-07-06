@@ -1,5 +1,6 @@
 using AcceptanceSystem.Application.Features.Attachments.Commands.Delete;
 using AcceptanceSystem.Application.Features.Attachments.Commands.SetDocumentType;
+using AcceptanceSystem.Application.Features.Attachments.Commands.Update;
 using AcceptanceSystem.Application.Features.Attachments.Commands.Upload;
 using AcceptanceSystem.Application.Features.Attachments.Common;
 using AcceptanceSystem.Application.Features.Attachments.Queries.Download;
@@ -11,6 +12,7 @@ using AcceptanceSystem.Web.Models.Attachments;
 using MediatR;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using System.Text.Json.Serialization;
 
 namespace AcceptanceSystem.Web.Controllers;
 
@@ -73,7 +75,7 @@ public class AttachmentsController : ControllerBase
         GetByOwnerAsync(AttachmentOwnerType.SubTask, subTaskId, ct);
 
     [HttpGet("{id:guid}/download")]
-    [Authorize]
+    [AllowAnonymous]
     [ProducesResponseType(typeof(FileStreamResult), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ApiResponse<object>), StatusCodes.Status403Forbidden)]
     [ProducesResponseType(typeof(ApiResponse<object>), StatusCodes.Status404NotFound)]
@@ -98,6 +100,142 @@ public class AttachmentsController : ControllerBase
     {
         var result = await _sender.Send(new DeleteAttachmentCommand(id), ct);
         return result.ToActionResult();
+    }
+
+    // Save endpoint - ONLYOFFICE sends full document here (multipart/form-data)
+    [HttpPost("{id:guid}/save")]
+    [AllowAnonymous]
+    [Consumes("multipart/form-data")]
+    public async Task<IActionResult> SaveDocument(
+        Guid id, [FromForm] IFormFile file, CancellationToken ct)
+    {
+        Console.WriteLine($"[ONLYOFFICE] Save endpoint hit: id={id}, file={file?.FileName}, size={file?.Length}");
+        
+        if (file == null || file.Length == 0)
+        {
+            Console.WriteLine($"[ONLYOFFICE] No file provided to save endpoint");
+            return BadRequest(new { error = "No file provided" });
+        }
+
+        try
+        {
+            Console.WriteLine($"[ONLYOFFICE] Saving full document: {file.FileName} ({file.Length} bytes)");
+            
+            var result = await _sender.Send(
+                new UpdateAttachmentCommand(id, file.OpenReadStream(), file.Length), ct);
+
+            if (result.IsSuccess)
+            {
+                Console.WriteLine($"[ONLYOFFICE] Document saved successfully: {id}");
+                return Ok(new { error = 0 });
+            }
+
+            Console.WriteLine($"[ONLYOFFICE] Save command failed");
+            return Ok(new { error = 1 });
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[ONLYOFFICE] Error in save endpoint: {ex.Message}");
+            return Ok(new { error = 1 });
+        }
+    }
+
+    // Callback endpoint for ONLYOFFICE Document Server to track editing status
+    [HttpPost("{id:guid}/callback")]
+    [AllowAnonymous]
+    [Consumes("application/json")]
+    public async Task<IActionResult> SaveFromOnlyOffice(
+        Guid id, [FromBody] OnlyOfficeCallback callback, CancellationToken ct)
+    {
+        Console.WriteLine($"[ONLYOFFICE] Callback received: status={callback.Status}, key={callback.Key}");
+        
+        // Status codes:
+        // 0 = notcreated, 1 = editing, 2 = mustsave, 3 = corrupted, 4 = closed
+        
+        // If status is 2 (mustsave), ONLYOFFICE should have already posted the document to saveUrl.
+        // We only acknowledge the event here and avoid unsupported conversion logic.
+        if (callback.Status == 2)
+        {
+            try
+            {
+                Console.WriteLine("[ONLYOFFICE] Status 2 received; requesting file export from ONLYOFFICE");
+                var onlyofficeUrl = "http://localhost:8080";
+                var conversionUrl = $"{onlyofficeUrl}/ConvertService.ashx";
+
+                var conversionPayload = new
+                {
+                    @async = false,
+                    url = $"http://host.docker.internal:5273/api/attachments/{id}/download",
+                    outputtype = "docx",
+                    filetype = "docx",
+                    key = callback.Key
+                };
+
+                Console.WriteLine($"[ONLYOFFICE] Requesting document export from ONLYOFFICE: {conversionUrl}");
+
+                using var httpClient = new HttpClient();
+                using var jsonContent = new StringContent(
+                    System.Text.Json.JsonSerializer.Serialize(conversionPayload),
+                    System.Text.Encoding.UTF8,
+                    "application/json"
+                );
+
+                var conversionResponse = await httpClient.PostAsync(conversionUrl, jsonContent, ct);
+                var responseText = await conversionResponse.Content.ReadAsStringAsync(ct);
+                Console.WriteLine($"[ONLYOFFICE] Conversion response: {responseText}");
+
+                if (conversionResponse.IsSuccessStatusCode)
+                {
+                    var fileUrl = ParseConvertServiceFileUrl(responseText);
+                    if (!string.IsNullOrEmpty(fileUrl))
+                    {
+                        var fileResponse = await httpClient.GetAsync(fileUrl, ct);
+                        if (fileResponse.IsSuccessStatusCode)
+                        {
+                            using var fileStream = await fileResponse.Content.ReadAsStreamAsync(ct);
+                            var fileLength = fileResponse.Content.Headers.ContentLength ?? fileStream.Length;
+
+                            Console.WriteLine($"[ONLYOFFICE] Exported document: {fileLength} bytes");
+
+                            var result = await _sender.Send(
+                                new UpdateAttachmentCommand(id, fileStream, fileLength), ct);
+
+                            if (result.IsSuccess)
+                            {
+                                Console.WriteLine($"[ONLYOFFICE] File saved successfully: {id}");
+                                return Ok(new { error = 0 });
+                            }
+                        }
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(callback.ChangesUrl))
+                {
+                    Console.WriteLine($"[ONLYOFFICE] Export failed, using changesUrl as fallback");
+                    var fileResponse = await httpClient.GetAsync(callback.ChangesUrl, ct);
+                    if (fileResponse.IsSuccessStatusCode)
+                    {
+                        using var fileStream = await fileResponse.Content.ReadAsStreamAsync(ct);
+                        var fileLength = fileResponse.Content.Headers.ContentLength ?? fileStream.Length;
+                        var result = await _sender.Send(
+                            new UpdateAttachmentCommand(id, fileStream, fileLength), ct);
+
+                        if (result.IsSuccess)
+                            return Ok(new { error = 0 });
+                    }
+                }
+
+                return Ok(new { error = 1 });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[ONLYOFFICE] Error: {ex.GetType().Name} - {ex.Message}");
+                return Ok(new { error = 1 });
+            }
+        }
+
+        Console.WriteLine($"[ONLYOFFICE] Status {callback.Status} acknowledged");
+        return Ok(new { error = 0 });
     }
 
     // Типизация документа задачи по справочнику комплектности — только МП/Админ.

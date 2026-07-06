@@ -101,4 +101,13 @@ public class Attachment : BaseEntity
             UploadedById = uploadedById
         };
     }
+
+    // Update file size after editing (e.g., from ONLYOFFICE callback)
+    public void UpdateFileSize(long newSizeBytes)
+    {
+        if (newSizeBytes <= 0)
+            throw new DomainException("File size must be greater than zero.");
+
+        SizeBytes = newSizeBytes;
+    }
 }
