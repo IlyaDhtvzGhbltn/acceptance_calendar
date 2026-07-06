@@ -471,7 +471,7 @@ export default function FileViewerModal({
   return (
     <>
       <Modal
-        title={`Просмотр файла: ${attachment.originalName}`}
+        title={`${attachment.originalName}`}
         open={open}
         onCancel={onClose}
         wrapperClassName="file-viewer-modal"
