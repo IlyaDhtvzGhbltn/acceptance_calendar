@@ -64,6 +64,30 @@ export async function downloadAttachment(id: string): Promise<Blob> {
   return response.data;
 }
 
+// Get attachment metadata (size, updated date) for checking if file was actually saved
+export async function getAttachmentInfo(id: string): Promise<{ sizeBytes: number; updatedAt: string }> {
+  const response = await apiClient.get<{ sizeBytes: number; updatedAt: string }>(
+    `/api/attachments/${id}/info`,
+  );
+  return response.data;
+}
+
+// Wait for OnlyOffice to send save callback
+export async function waitForAttachmentSave(id: string): Promise<{ saved: boolean }> {
+  const response = await apiClient.post<{ saved: boolean }>(
+    `/api/attachments/${id}/wait-for-save`,
+  );
+  return response.data;
+}
+
+// Check if attachment was recently saved by ONLYOFFICE callback
+export async function checkAttachmentSaveStatus(id: string): Promise<{ saved: boolean; saveTime: number | null }> {
+  const response = await apiClient.get<{ saved: boolean; saveTime: number | null }>(
+    `/api/attachments/${id}/check-save`,
+  );
+  return response.data;
+}
+
 export async function deleteAttachment(id: string): Promise<ApiResponse<object>> {
   const response = await apiClient.delete<ApiResponse<object>>(`/api/attachments/${id}`);
   return response.data;

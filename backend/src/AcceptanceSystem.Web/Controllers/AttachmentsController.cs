@@ -5,6 +5,7 @@ using AcceptanceSystem.Application.Features.Attachments.Commands.Upload;
 using AcceptanceSystem.Application.Features.Attachments.Common;
 using AcceptanceSystem.Application.Features.Attachments.Queries.Download;
 using AcceptanceSystem.Application.Features.Attachments.Queries.GetByOwner;
+using AcceptanceSystem.Application.Features.Attachments.Queries.GetInfo;
 using AcceptanceSystem.Domain.Enums;
 using AcceptanceSystem.Web.Extensions;
 using AcceptanceSystem.Web.Models;
@@ -21,6 +22,9 @@ namespace AcceptanceSystem.Web.Controllers;
 public class AttachmentsController : ControllerBase
 {
     private readonly ISender _sender;
+    private static readonly Dictionary<Guid, DateTime> LastSuccessfulSaveTime = new();
+    private static readonly Dictionary<Guid, TaskCompletionSource<bool>> PendingSaveRequests = new();
+    private static readonly object PendingSaveLock = new();
 
     public AttachmentsController(ISender sender)
     {
@@ -90,6 +94,88 @@ public class AttachmentsController : ControllerBase
         return File(file.Content, file.ContentType, file.FileName);
     }
 
+    // Get attachment metadata (size, updated date) - used by frontend to check if file was saved
+    [HttpGet("{id:guid}/info")]
+    [AllowAnonymous]
+    [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ApiResponse<object>), StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> GetAttachmentInfo(Guid id, CancellationToken ct)
+    {
+        var attachment = await _sender.Send(new GetAttachmentInfoQuery(id), ct);
+        if (attachment.IsFailure)
+            return attachment.ToActionResult();
+
+        return Ok(attachment.Value);
+    }
+
+    // Frontend calls this to wait for OnlyOffice to send save callback
+    [HttpPost("{id:guid}/wait-for-save")]
+    [AllowAnonymous]
+    public async Task<IActionResult> WaitForSave(Guid id, CancellationToken ct)
+    {
+        Console.WriteLine($"[ONLYOFFICE] Frontend waiting for save on: {id}");
+        
+        var tcs = new TaskCompletionSource<bool>();
+        
+        lock (PendingSaveLock)
+        {
+            PendingSaveRequests[id] = tcs;
+        }
+        
+        try
+        {
+            // Wait up to 5 minutes for callback to complete the save
+            using (ct.Register(() => tcs.TrySetCanceled()))
+            {
+                var completedTask = await Task.WhenAny(
+                    tcs.Task, 
+                    Task.Delay(300000, ct)  // 5 minute timeout
+                );
+                
+                if (completedTask == tcs.Task && tcs.Task.IsCompletedSuccessfully)
+                {
+                    Console.WriteLine($"[ONLYOFFICE] ✓ Callback completed save for: {id}");
+                    return Ok(new { saved = true });
+                }
+                
+                Console.WriteLine($"[ONLYOFFICE] ⚠ Timeout waiting for callback: {id}");
+                return StatusCode(408, new { saved = false });
+            }
+        }
+        finally
+        {
+            lock (PendingSaveLock)
+            {
+                PendingSaveRequests.Remove(id);
+            }
+        }
+    }
+
+    // Check if attachment was recently saved by ONLYOFFICE callback
+    [HttpGet("{id:guid}/check-save")]
+    [AllowAnonymous]
+    [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
+    public IActionResult CheckSaveStatus(Guid id)
+    {
+        lock (LastSuccessfulSaveTime)
+        {
+            var hasSaveRecord = LastSuccessfulSaveTime.TryGetValue(id, out var saveTime);
+            
+            // Return save time as milliseconds since Unix epoch (to match JavaScript Date.now())
+            long? saveTimeMs = null;
+            if (hasSaveRecord)
+            {
+                // Convert DateTime to milliseconds since epoch
+                var epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                saveTimeMs = (long)(saveTime - epoch).TotalMilliseconds;
+            }
+            
+            Console.WriteLine($"[ONLYOFFICE] Check save status for {id}: hasSaveRecord={hasSaveRecord}, saveTime={saveTimeMs}");
+            
+            return Ok(new { saved = hasSaveRecord, saveTime = saveTimeMs });
+        }
+    }
+
     // РП-владелец может удалять файлы своей несогласованной задачи — точное право проверяет резолвер.
     [HttpDelete("{id:guid}")]
     [Authorize(Policy = "RequireRPOrMPOrAdmin")]
@@ -147,17 +233,22 @@ public class AttachmentsController : ControllerBase
     public async Task<IActionResult> SaveFromOnlyOffice(
         Guid id, [FromBody] OnlyOfficeCallback callback, CancellationToken ct)
     {
-        Console.WriteLine($"[ONLYOFFICE] Callback received: status={callback.Status}, key={callback.Key}, url={callback.Url}");
-        
-        // Status codes: 1=editing, 2=mustsave, 3=corrupted, 4=closed without changes, 6=forcesave
-        if (callback.Status == 2 || callback.Status == 6)
+        string statusName = callback.Status switch
         {
-            if (string.IsNullOrEmpty(callback.Url))
-            {
-                Console.WriteLine("[ONLYOFFICE] No url in callback payload, cannot save");
-                return Ok(new { error = 1 });
-            }
-
+            1 => "EDITING",
+            2 => "MUSTSAVE",
+            3 => "CORRUPTED",
+            4 => "CLOSED",
+            6 => "FORCESAVE",
+            _ => "UNKNOWN"
+        };
+        Console.WriteLine($"[ONLYOFFICE] Callback received: status={callback.Status} ({statusName}), url={(!string.IsNullOrEmpty(callback.Url) ? "HAS FILE" : "NO FILE")}");
+        
+        // Status codes: 1=editing, 2=mustsave, 3=corrupted, 4=closed, 6=forcesave
+        // If URL is provided, it means there's a file to save (status 4 with changes, 2, or 6)
+        if ((callback.Status == 2 || callback.Status == 6 || callback.Status == 4) && !string.IsNullOrEmpty(callback.Url))
+        {
+            Console.WriteLine($"[ONLYOFFICE] ⚡ Processing save: status={statusName}, hasUrl=true");
             try
             {
                 // OnlyOffice provides the download URL for the edited document in callback.Url.
@@ -187,7 +278,24 @@ public class AttachmentsController : ControllerBase
 
                 if (result.IsSuccess)
                 {
-                    Console.WriteLine($"[ONLYOFFICE] File saved successfully: {id}");
+                    Console.WriteLine($"[ONLYOFFICE] ✓ File saved successfully: {id}");
+                    // Record successful save time for frontend polling
+                    lock (LastSuccessfulSaveTime)
+                    {
+                        LastSuccessfulSaveTime[id] = DateTime.UtcNow;
+                    }
+                    
+                    // Notify frontend if it's waiting for save
+                    lock (PendingSaveLock)
+                    {
+                        if (PendingSaveRequests.TryGetValue(id, out var tcs))
+                        {
+                            Console.WriteLine($"[ONLYOFFICE] → Notifying waiting frontend request for: {id}");
+                            tcs.TrySetResult(true);
+                            PendingSaveRequests.Remove(id);
+                        }
+                    }
+                    
                     return Ok(new { error = 0 });
                 }
 
@@ -201,7 +309,7 @@ public class AttachmentsController : ControllerBase
             }
         }
 
-        Console.WriteLine($"[ONLYOFFICE] Status {callback.Status} acknowledged");
+        Console.WriteLine($"[ONLYOFFICE] ℹ Ignoring - status={statusName} (no file to save)");
         return Ok(new { error = 0 });
     }
 

@@ -3,7 +3,7 @@ import { DownloadOutlined, SaveOutlined } from '@ant-design/icons';
 import { useState, useEffect, useRef } from 'react';
 import type { AttachmentDto } from '../../api/types';
 import { downloadFile } from '../../utils/downloadFile';
-import { downloadAttachment } from '../../api/attachments';
+import { downloadAttachment, waitForAttachmentSave } from '../../api/attachments';
 import { useUpdateAttachment } from '../../hooks/useAttachments';
 
 // Add CSS for fullscreen modal
@@ -98,8 +98,18 @@ export default function FileViewerModal({
   const editorRef = useRef<HTMLDivElement>(null);
   const [showEditor, setShowEditor] = useState(false);
   const editorInstanceRef = useRef<any>(null);
-  const savingTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const updateAttachment = useUpdateAttachment();
+
+  // DEBUG: Log component state
+  useEffect(() => {
+    console.log('[FileViewerModal] *** COMPONENT STATE ***', {
+      attachment: attachment?.id,
+      open,
+      canEdit,
+      showEditor,
+      isSaving,
+    });
+  }, [attachment?.id, open, canEdit, showEditor, isSaving]);
 
   useEffect(() => {
     // Load ONLYOFFICE API script when component mounts
@@ -168,15 +178,6 @@ export default function FileViewerModal({
 
     return () => clearTimeout(timer);
   }, [open, attachment?.id]);
-
-  // Cleanup timeout on unmount or modal close
-  useEffect(() => {
-    return () => {
-      if (savingTimeoutRef.current) {
-        clearTimeout(savingTimeoutRef.current);
-      }
-    };
-  }, []);
 
   const loadDocumentInEditor = async () => {
     if (!attachment) {
@@ -309,17 +310,26 @@ export default function FileViewerModal({
         },
         events: {
           onDocumentReady: () => {
-            console.log('[FileViewerModal] ✓ Document ready for viewing/editing');
+            console.log('[FileViewerModal] ✓✓✓ Document ready');
+            console.log('[FileViewerModal] Available methods:', 
+              Object.getOwnPropertyNames(Object.getPrototypeOf(editorInstanceRef.current || {}))
+                .filter(m => !m.startsWith('_'))
+                .slice(0, 20)
+            );
             setLoading(false);
+            setShowEditor(true);
           },
-          onDocumentStateChange: () => {
-            console.log('[FileViewerModal] Document state changed - autosaving or editor state update');
+          onDocumentStateChange: (event: any) => {
+            console.log('[FileViewerModal] Document state changed:', event);
           },
-          onDownloadAs: () => {
-            console.log('[FileViewerModal] File download starting');
+          onDownloadAs: (event: any) => {
+            console.log('[FileViewerModal] onDownloadAs event:', event);
           },
           onRequestSaveAs: (event: any) => {
-            console.log('[FileViewerModal] SaveAs requested:', event);
+            console.log('[FileViewerModal] onRequestSaveAs event:', event);
+          },
+          onSave: (event: any) => {
+            console.log('[FileViewerModal] onSave event:', event);
           },
           onError: (event: any) => {
             console.error('[FileViewerModal] ✗ ONLYOFFICE error event:', event);
@@ -336,8 +346,13 @@ export default function FileViewerModal({
             console.warn('[FileViewerModal] ⚠ ONLYOFFICE warning:', event);
           },
           onRequestClose: () => {
-            console.log('[FileViewerModal] Close requested');
-            onClose();
+            console.log('[FileViewerModal] Editor close requested, isSaving=', isSaving);
+            // Don't close modal if save is in progress - handleSave will close after backend confirms
+            if (!isSaving) {
+              onClose();
+            } else {
+              console.log('[FileViewerModal] Save in progress, not closing modal');
+            }
           },
         },
       };
@@ -374,36 +389,69 @@ export default function FileViewerModal({
   };
 
   const handleSave = async () => {
-    console.log('[FileViewerModal] Save button clicked');
+    console.log('[FileViewerModal] ⚡ SAVE BUTTON CLICKED!!!', {
+      attachment: attachment?.id,
+      canEdit,
+      showEditor,
+      isSaving,
+      editorRef: !!editorRef.current,
+      editorInstance: !!editorInstanceRef.current,
+    });
     setIsSaving(true);
-    antdMessage.loading('Идет сохранение...');
+
+    if (!attachment) {
+      console.warn('[FileViewerModal] No attachment!');
+      setIsSaving(false);
+      return;
+    }
 
     if (editorInstanceRef.current && typeof editorInstanceRef.current.serviceCommand === 'function') {
       try {
-        editorInstanceRef.current.serviceCommand('save');
+        console.log('[FileViewerModal] Step 1: Sending /wait-for-save to backend...');
+        // Отправляем /wait-for-save БЕЗ await
+        const savePromise = waitForAttachmentSave(attachment.id);
         
-        // Clear any previous timeout
-        if (savingTimeoutRef.current) {
-          clearTimeout(savingTimeoutRef.current);
+        console.log('[FileViewerModal] Step 1b: Waiting 500ms for backend to create listener...');
+        // CRITICAL: Ждем 500ms чтобы сервер успел создать TaskCompletionSource и слушать callback
+        await new Promise(resolve => setTimeout(resolve, 500));
+        
+        console.log('[FileViewerModal] Step 2: Closing editor to finalize save');
+        antdMessage.destroy();
+        antdMessage.loading('Сохраняю документ...');
+        
+        // Close editor - OnlyOffice will send final callback with status=4 and the saved file
+        console.log('[FileViewerModal] Destroying editor to trigger final save callback');
+        try {
+          editorInstanceRef.current.destroyEditor();
+          console.log('[FileViewerModal] Editor destroyed, waiting for OnlyOffice callback...');
+        } catch (err) {
+          console.error('[FileViewerModal] destroyEditor error:', err);
+          throw err;
         }
         
-        // Wait for save to complete (backend processes callback), then close modal
-        savingTimeoutRef.current = setTimeout(() => {
-          console.log('[FileViewerModal] Save completed, closing modal');
-          setIsSaving(false);
-          antdMessage.destroy();
-          antdMessage.success('Файл успешно сохранен');
-          // Close modal after brief delay
+        console.log('[FileViewerModal] Step 3: Waiting for backend callback confirmation...');
+        const result = await savePromise;
+        
+        antdMessage.destroy();
+        
+        if (result.saved) {
+          console.log('[FileViewerModal] Step 4: ✓ Backend confirmed, closing');
+          antdMessage.success('Файл успешно сохранен!');
+          
           setTimeout(() => {
+            setIsSaving(false);
             onClose();
           }, 500);
-        }, 2500);
-        return;
+        } else {
+          console.warn('[FileViewerModal] Backend save failed');
+          antdMessage.error('Ошибка сохранения файла');
+          setIsSaving(false);
+        }
       } catch (error) {
-        console.error('[FileViewerModal] serviceCommand save failed:', error);
+        console.error('[FileViewerModal] Save error:', error);
         setIsSaving(false);
         antdMessage.destroy();
-        antdMessage.error('Ошибка при сохранении');
+        antdMessage.error('Ошибка: ' + (error instanceof Error ? error.message : 'неизвестная ошибка'));
       }
     }
   };
@@ -411,6 +459,14 @@ export default function FileViewerModal({
   if (!attachment) return null;
 
   const canEditFile = canEdit && isEditableFormat(attachment.originalName);
+
+  // DEBUG: Log footer rendering
+  console.log('[FileViewerModal] RENDERING FOOTER', {
+    showEditor,
+    canEdit,
+    canEditFile,
+    footerButtons: showEditor ? (canEdit ? 'Close + Save' : 'Close only') : 'Close + Download',
+  });
 
   return (
     <>
@@ -423,16 +479,21 @@ export default function FileViewerModal({
           <Button key="close" onClick={onClose} disabled={isSaving}>
             Закрыть
           </Button>,
-          canEdit && <Button
-            key="save"
-            type="primary"
-            icon={<SaveOutlined />}
-            loading={isSaving}
-            disabled={isSaving}
-            onClick={handleSave}
-          >
-            {isSaving ? 'Сохраняется...' : 'Сохранить'}
-          </Button>,
+          ...(canEdit ? [
+            <Button
+              key="save"
+              type="primary"
+              icon={<SaveOutlined />}
+              loading={isSaving}
+              disabled={isSaving}
+              onClick={() => {
+                console.log('[FileViewerModal] Save button onClick fired');
+                handleSave();
+              }}
+            >
+              {isSaving ? 'Сохраняется...' : 'Сохранить'}
+            </Button>,
+          ] : []),
         ] : [
           <Button key="close" onClick={onClose}>
             Закрыть
