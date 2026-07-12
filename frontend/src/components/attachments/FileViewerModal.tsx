@@ -537,6 +537,10 @@ export default function FileViewerModal({
             id: currentUser?.id || 'local-user',
             name: currentUser?.fullName || currentUser?.email || 'User',
           },
+          coEditing: {
+            mode: 'fast',   // Real-time sync — no manual "reload" button needed
+            change: false,  // Don't allow users to switch co-editing mode
+          },
           customization: {
             autosave: false, // Disabled - we use forcesave instead
             forcesave: canEditFile, // Periodic forcesave to trigger callbacks every ~10 seconds
@@ -584,6 +588,12 @@ export default function FileViewerModal({
           },
           onWarning: (event: any) => {
             console.warn('[FileViewerModal] ⚠ ONLYOFFICE warning:', event);
+          },
+          onOutdatedVersion: () => {
+            // Fired by ONLYOFFICE when a newer saved version is available.
+            // Auto-reload the editor instead of showing the manual "reload" button.
+            console.log('[FileViewerModal] onOutdatedVersion: auto-reloading editor...');
+            loadDocumentInEditor();
           },
           onRequestClose: () => {
             console.log('[FileViewerModal] Editor close requested, isSaving=', isSaving);
