@@ -476,25 +476,47 @@ public class AttachmentsController : ControllerBase
         var result = await _sender.Send(
             new StartEditingSessionCommand(id, userId, userName), ct);
         
-        // Notify other editors through WebSocket if this is a new editor joining
-        if (result.IsNewEditor)
+        // Notify other editors through WebSocket when this editor joins/resumes
+        // Send EditorJoined event AND the full updated editors list for reliability
+        try
         {
-            try
-            {
-                await _editingHub.Clients.Group($"document-{id}")
-                    .SendAsync("EditorJoined", new
-                    {
-                        attachmentId = id.ToString(),
-                        userId = userId,
-                        userName = userName,
-                        timestamp = DateTime.UtcNow
-                    }, ct);
-                Console.WriteLine($"[COLLAB] ✓ Sent EditorJoined notification for {userName}");
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[COLLAB] ⚠️ Error sending EditorJoined notification: {ex.Message}");
-            }
+            var groupName = $"document-{id}";
+            
+            // 1. Send EditorJoined event (for real-time notification)
+            Console.WriteLine($"[COLLAB] Sending EditorJoined to group '{groupName}' for {userName}");
+            await _editingHub.Clients.Group(groupName)
+                .SendAsync("EditorJoined", new
+                {
+                    attachmentId = id.ToString(),
+                    userId = userId,
+                    userName = userName,
+                    isNewEditor = result.IsNewEditor,
+                    timestamp = DateTime.UtcNow
+                }, ct);
+            Console.WriteLine($"[COLLAB] ✓ Sent EditorJoined notification for {userName} (IsNewEditor={result.IsNewEditor}) to group '{groupName}'");
+            
+            // 2. Send full editors list update (for reliability - ensures list is always in sync)
+            var editorsData = result.Editors.Select(e => new 
+            { 
+                e.UserId, 
+                e.UserName, 
+                e.JoinedAt 
+            }).ToList();
+            
+            Console.WriteLine($"[COLLAB] Sending EditorsListUpdated to group '{groupName}' with {editorsData.Count} editors");
+            await _editingHub.Clients.Group(groupName)
+                .SendAsync("EditorsListUpdated", new
+                {
+                    attachmentId = id.ToString(),
+                    editors = editorsData,
+                    timestamp = DateTime.UtcNow
+                }, ct);
+            Console.WriteLine($"[COLLAB] ✓ Sent EditorsListUpdated with {editorsData.Count} editors to group '{groupName}'");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[COLLAB] ⚠️ Error sending WebSocket notifications: {ex.Message}");
+            Console.WriteLine($"[COLLAB] Exception: {ex}");
         }
         
         return Ok(new
@@ -552,8 +574,10 @@ public class AttachmentsController : ControllerBase
             Console.WriteLine($"[COLLAB] Remaining editors: {result.RemainingEditors?.Count ?? 0}");
             
             // Notify other editors through WebSocket that this editor left
+            // Send both EditorLeft event AND the updated editors list for reliability
             try
             {
+                // 1. Send EditorLeft event (for real-time notification)
                 await _editingHub.Clients.Group($"document-{id}")
                     .SendAsync("EditorLeft", new
                     {
@@ -563,10 +587,35 @@ public class AttachmentsController : ControllerBase
                         timestamp = DateTime.UtcNow
                     }, ct);
                 Console.WriteLine($"[COLLAB] ✓ Sent EditorLeft notification for {userName}");
+                
+                // 2. Send updated editors list (for reliability)
+                List<dynamic> editorsData;
+                if (result.RemainingEditors != null && result.RemainingEditors.Count > 0)
+                {
+                    editorsData = result.RemainingEditors.Select(e => (dynamic)new 
+                    { 
+                        e.UserId, 
+                        e.UserName, 
+                        e.JoinedAt 
+                    }).ToList();
+                }
+                else
+                {
+                    editorsData = new List<dynamic>();
+                }
+                
+                await _editingHub.Clients.Group($"document-{id}")
+                    .SendAsync("EditorsListUpdated", new
+                    {
+                        attachmentId = id.ToString(),
+                        editors = editorsData,
+                        timestamp = DateTime.UtcNow
+                    }, ct);
+                Console.WriteLine($"[COLLAB] ✓ Sent EditorsListUpdated with {editorsData.Count} remaining editors");
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[COLLAB] ⚠️ Error sending EditorLeft notification: {ex.Message}");
+                Console.WriteLine($"[COLLAB] ⚠️ Error sending WebSocket notifications: {ex.Message}");
             }
         }
         else

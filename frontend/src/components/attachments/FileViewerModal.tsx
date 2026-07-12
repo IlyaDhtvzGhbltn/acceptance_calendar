@@ -158,6 +158,16 @@ export default function FileViewerModal({
         console.warn('[FileViewerModal] Could not refresh editor list:', err);
       });
     },
+    onEditorsListUpdated: (event) => {
+      console.log('[FileViewerModal] Editors list updated:', event.editors);
+      // Directly update editors list from backend
+      setEditors(event.editors.map(e => ({
+        userId: e.userId,
+        userName: e.userName,
+        joinedAt: e.joinedAt,
+      })));
+      console.log('[FileViewerModal] Updated editor list from server:', event.editors);
+    },
   });
 
   // Clean up session when page unloads (user closes browser/tab)
@@ -248,10 +258,11 @@ export default function FileViewerModal({
   useEffect(() => {
     if (!open) {
       console.log('[FileViewerModal] Modal closed - ending editing session');
-      // End editing session if it was started
-      if (attachment && sessionKey) {
-        console.log('[FileViewerModal] Calling endEditingSession for attachment:', attachment.id);
-        endEditingSession(attachment.id)
+      // End editing session if it was initialized (use ref, not state, since state might lag)
+      const attachmentId = sessionInitializedRef.current || attachment?.id;
+      if (attachmentId) {
+        console.log('[FileViewerModal] Calling endEditingSession for attachment:', attachmentId);
+        endEditingSession(attachmentId)
           .then(() => {
             console.log('[FileViewerModal] ✓ Editing session ended successfully');
           })
@@ -337,6 +348,35 @@ export default function FileViewerModal({
       }
     };
   }, [open, attachment?.id, canEdit]);
+
+  // Polling for editors list updates (as a backup to WebSocket)
+  // This ensures synchronization even if WebSocket events are missed
+  useEffect(() => {
+    if (!open || !attachment || !sessionInitializedRef.current) {
+      return;
+    }
+
+    console.log('[FileViewerModal] Starting polling for editors list updates');
+
+    const editorsPollingInterval = setInterval(async () => {
+      try {
+        const result = await getEditorsForAttachment(attachment.id);
+        console.log('[FileViewerModal] Editors polling refresh:', result.editors);
+        // Update if changed
+        if (JSON.stringify(result.editors) !== JSON.stringify(editors)) {
+          setEditors(result.editors);
+          console.log('[FileViewerModal] Editors list updated via polling');
+        }
+      } catch (err) {
+        console.warn('[FileViewerModal] Could not refresh editors via polling:', err);
+      }
+    }, 3000); // Poll every 3 seconds
+
+    return () => {
+      clearInterval(editorsPollingInterval);
+      console.log('[FileViewerModal] Stopped polling for editors list');
+    };
+  }, [open, attachment?.id, editors]);
 
   // Polling for remote file updates (when other users save)
   useEffect(() => {

@@ -22,11 +22,24 @@ interface EditorLeftEvent {
   timestamp: string;
 }
 
+interface EditorListItem {
+  userId: string;
+  userName: string;
+  joinedAt: string;
+}
+
+interface EditorsListUpdatedEvent {
+  attachmentId: string;
+  editors: EditorListItem[];
+  timestamp: string;
+}
+
 interface UseEditingRealtimeOptions {
   attachmentId?: string;
   onDocumentUpdated?: (event: DocumentUpdateEvent) => void;
   onEditorJoined?: (event: EditorJoinedEvent) => void;
   onEditorLeft?: (event: EditorLeftEvent) => void;
+  onEditorsListUpdated?: (event: EditorsListUpdatedEvent) => void;
 }
 
 export function useEditingRealtime({
@@ -34,6 +47,7 @@ export function useEditingRealtime({
   onDocumentUpdated,
   onEditorJoined,
   onEditorLeft,
+  onEditorsListUpdated,
 }: UseEditingRealtimeOptions) {
   const connectionRef = useRef<signalR.HubConnection | null>(null);
   const isConnectedRef = useRef(false);
@@ -75,6 +89,11 @@ export function useEditingRealtime({
     connection.on('EditorLeft', (event: EditorLeftEvent) => {
       console.log('[useEditingRealtime] EditorLeft event:', event);
       onEditorLeft?.(event);
+    });
+
+    connection.on('EditorsListUpdated', (event: EditorsListUpdatedEvent) => {
+      console.log('[useEditingRealtime] EditorsListUpdated event:', event);
+      onEditorsListUpdated?.(event);
     });
 
     connection.onreconnecting((error) => {
