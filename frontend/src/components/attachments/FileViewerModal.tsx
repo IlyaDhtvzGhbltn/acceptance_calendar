@@ -6,6 +6,7 @@ import { downloadFile } from '../../utils/downloadFile';
 import { downloadAttachment, waitForAttachmentSave, startEditingSession, endEditingSession, getAttachmentInfo, getEditorsForAttachment } from '../../api/attachments';
 import { useUpdateAttachment } from '../../hooks/useAttachments';
 import { useEditingRealtime } from '../../hooks/useEditingRealtime';
+import { useAuthStore } from '../../stores/authStore';
 import type { Editor } from '../../api/attachments';
 
 // Add CSS for fullscreen modal
@@ -93,6 +94,7 @@ export default function FileViewerModal({
   documentServerUrl = 'http://localhost:8080', // Default ONLYOFFICE Document Server URL
 }: FileViewerModalProps) {
   const { message: antdMessage } = App.useApp();
+  const currentUser = useAuthStore(state => state.user);
   const [loading, setLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [imageUrl, setImageUrl] = useState<string>('');
@@ -102,6 +104,7 @@ export default function FileViewerModal({
   const editorInstanceRef = useRef<any>(null);
   const updateAttachment = useUpdateAttachment();
   const [sessionKey, setSessionKey] = useState<string | null>(null);
+  const sessionKeyRef = useRef<string | null>(null); // Ref mirror so loadDocumentInEditor always reads latest value
   const [editors, setEditors] = useState<Editor[]>([]);
   const [remoteUpdatePending, setRemoteUpdatePending] = useState(false);
   const lastRemoteUpdateRef = useRef<string>('');
@@ -114,29 +117,17 @@ export default function FileViewerModal({
   useEditingRealtime({
     attachmentId: attachment?.id,
     onDocumentUpdated: (event) => {
-      // Avoid processing our own updates
-      if (lastRemoteUpdateRef.current === `${event.timestamp}-${event.updatedByUserId}`) {
-        lastRemoteUpdateRef.current = '';
+      console.log('[FileViewerModal] Document updated by:', event.updatedByUserName, 'userId:', event.updatedByUserId, '| currentUser:', currentUser?.id);
+
+      // Skip if WE are the one who saved
+      if (currentUser && event.updatedByUserId === currentUser.id) {
+        console.log('[FileViewerModal] Skipping — this is our own save');
         return;
       }
 
-      console.log('[FileViewerModal] Document updated by:', event.updatedByUserName);
-      
-      // Mark that there's a pending remote update
+      // Another user saved. Show notification.
+      antdMessage.info(`Документ обновлён пользователем ${event.updatedByUserName}`);
       setRemoteUpdatePending(true);
-      
-      // Show notification
-      antdMessage.info(`${event.updatedByUserName} обновил документ`);
-      
-      // Reload document if editor is open
-      if (showEditor && editorInstanceRef.current) {
-        console.log('[FileViewerModal] Reloading document in editor...');
-        // We'll reload the document by calling loadDocumentInEditor after a short delay
-        setTimeout(() => {
-          loadDocumentInEditor();
-          setRemoteUpdatePending(false);
-        }, 500);
-      }
     },
     onEditorJoined: (event) => {
       console.log('[FileViewerModal] Editor joined:', event.userName);
@@ -272,6 +263,7 @@ export default function FileViewerModal({
       }
       // Reset all session state
       setSessionKey(null);
+      sessionKeyRef.current = null;
       setEditors([]);
       sessionInitializedRef.current = ''; // Allow next open to reinitialize
       lastFileVersionRef.current = '';
@@ -316,6 +308,7 @@ export default function FileViewerModal({
           console.log('[FileViewerModal] Starting editing session...');
           const result = await startEditingSession(attachment.id);
           sessionInitializedRef.current = attachment.id; // Mark as initialized
+          sessionKeyRef.current = result.sessionKey; // Set ref immediately (sync)
           setSessionKey(result.sessionKey);
           setEditors(result.editors);
           console.log('[FileViewerModal] Editing session started:', {
@@ -390,37 +383,11 @@ export default function FileViewerModal({
       try {
         const info = await getAttachmentInfo(attachment.id);
         const currentVersion = info.updatedAt;
-        const now = Date.now();
-
-        // Check if this is a change from ANOTHER user (not from our own recent save)
-        // Ignore changes within 5 seconds of our save to avoid reloading our own changes
-        const timeSinceOurSave = now - lastOurSaveTimeRef.current;
-        const isOurOwnChange = timeSinceOurSave < 5000;
-
         if (lastFileVersionRef.current && lastFileVersionRef.current !== currentVersion) {
-          if (isOurOwnChange) {
-            console.log('[FileViewerModal] ℹ️ File changed but it\'s our recent save, skipping reload');
-            lastFileVersionRef.current = currentVersion;
-            return;
-          }
-
-          // Prevent concurrent reloads
-          if (isReloadingRef.current) {
-            console.log('[FileViewerModal] ⏳ Reload already in progress, skipping...');
-            return;
-          }
-
-          console.log('[FileViewerModal] 🔄 File updated by another user, reloading...');
-          console.log('[FileViewerModal] Version changed:', lastFileVersionRef.current, '→', currentVersion);
-
-          antdMessage.info('Документ обновлён другим пользователем');
-          
-          // Reload the document
-          isReloadingRef.current = true;
-          setTimeout(() => {
-            loadDocumentInEditor();
-            isReloadingRef.current = false;
-          }, 500);
+          // Version changed. Since ONLYOFFICE editor is open, it handles collaborative sync
+          // internally — no need to show a notification or reload the editor.
+          console.log('[FileViewerModal] File version changed silently:', lastFileVersionRef.current, '→', currentVersion);
+          lastFileVersionRef.current = currentVersion;
         } else if (!lastFileVersionRef.current) {
           // First check, just store the version
           lastFileVersionRef.current = currentVersion;
@@ -555,7 +522,7 @@ export default function FileViewerModal({
         type: 'desktop',
         document: {
           fileType: ext,
-          key: sessionKey || `${attachment.id}-${Date.now()}`,
+          key: sessionKeyRef.current || sessionKey || attachment.id,
           title: attachment.originalName,
           url: fileUrl,
           permissions: {
@@ -567,8 +534,8 @@ export default function FileViewerModal({
         editorConfig: {
           mode: canEditFile ? 'edit' : 'view',
           user: {
-            id: 'local-user',
-            name: 'User',
+            id: currentUser?.id || 'local-user',
+            name: currentUser?.fullName || currentUser?.email || 'User',
           },
           customization: {
             autosave: false, // Disabled - we use forcesave instead

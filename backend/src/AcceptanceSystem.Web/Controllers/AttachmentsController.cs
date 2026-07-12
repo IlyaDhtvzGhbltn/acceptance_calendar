@@ -287,7 +287,7 @@ public class AttachmentsController : ControllerBase
             {
                 // Has URL - download and save the file
                 Console.WriteLine($"[ONLYOFFICE] ⚡ Processing save: status={statusName}, saving file");
-                await SaveFileFromUrl(id, callback.Url, ct);
+                await SaveFileFromUrl(id, callback.Url, callback.Users, ct);
             }
             else
             {
@@ -321,7 +321,7 @@ public class AttachmentsController : ControllerBase
             {
                 // If there's a URL, file has changes - save it
                 Console.WriteLine($"[ONLYOFFICE] File has changes, saving...");
-                await SaveFileFromUrl(id, callback.Url, ct);
+                await SaveFileFromUrl(id, callback.Url, callback.Users, ct);
             }
             else
             {
@@ -350,7 +350,7 @@ public class AttachmentsController : ControllerBase
         }
     }
 
-    private async Task SaveFileFromUrl(Guid id, string fileUrl, CancellationToken ct)
+    private async Task SaveFileFromUrl(Guid id, string fileUrl, List<string>? callbackUsers, CancellationToken ct)
     {
         try
         {
@@ -385,24 +385,44 @@ public class AttachmentsController : ControllerBase
                     LastSuccessfulSaveTime[id] = DateTime.UtcNow;
                 }
 
-                // Get current editors to find who made the change
+                // Determine who saved: prefer callbackUsers list from ONLYOFFICE (most accurate)
                 var editorsResult = await _sender.Send(new GetEditorsQuery(id), ct);
-                if (editorsResult.Editors.Count > 0)
+                var editors = editorsResult.Editors;
+
+                // Find matching editor by userId from ONLYOFFICE callback
+                var savingUserId = (Guid?)null;
+                var savingUserName = string.Empty;
+
+                if (callbackUsers != null && callbackUsers.Count > 0 &&
+                    Guid.TryParse(callbackUsers[0], out var parsedUserId))
                 {
-                    // Use first editor as the one who made the change
-                    var editor = editorsResult.Editors[0];
-                    
+                    var matched = editors.FirstOrDefault(e => e.UserId == parsedUserId);
+                    if (matched != null)
+                    {
+                        savingUserId = matched.UserId;
+                        savingUserName = matched.UserName;
+                    }
+                }
+
+                if (savingUserId == null && editors.Count > 0)
+                {
+                    savingUserId = editors[0].UserId;
+                    savingUserName = editors[0].UserName;
+                }
+
+                if (savingUserId != null)
+                {
                     // Notify all subscribers that document was updated
                     await _editingHub.Clients.Group($"document-{id}")
                         .SendAsync("DocumentUpdated", new
                         {
                             attachmentId = id,
-                            updatedByUserId = editor.UserId,
-                            updatedByUserName = editor.UserName,
+                            updatedByUserId = savingUserId,
+                            updatedByUserName = savingUserName,
                             timestamp = DateTime.UtcNow
                         }, ct);
                     
-                    Console.WriteLine($"[ONLYOFFICE] 📢 Notified all editors: document updated by {editor.UserName}");
+                    Console.WriteLine($"[ONLYOFFICE] 📢 Notified all editors: document updated by {savingUserName} (id={savingUserId})");
                 }
             }
             else

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useCallback } from 'react';
 import * as signalR from '@microsoft/signalr';
+import { useAuthStore } from '../stores/authStore';
 
 interface DocumentUpdateEvent {
   attachmentId: string;
@@ -52,6 +53,8 @@ export function useEditingRealtime({
   const connectionRef = useRef<signalR.HubConnection | null>(null);
   const isConnectedRef = useRef(false);
 
+  const accessToken = useAuthStore(state => state.accessToken);
+
   // Initialize connection
   useEffect(() => {
     if (!attachmentId) {
@@ -65,10 +68,8 @@ export function useEditingRealtime({
 
     const connection = new signalR.HubConnectionBuilder()
       .withUrl(hubUrl, {
-        withCredentials: true,
-        headers: {
-          // Auth header will be added by interceptor if needed
-        },
+        // SignalR requires the token via accessTokenFactory (not headers) for WebSocket transport
+        accessTokenFactory: () => accessToken ?? '',
       })
       .withAutomaticReconnect([0, 2000, 10000, 30000])
       .withHubProtocol(new signalR.JsonHubProtocol())
@@ -154,7 +155,7 @@ export function useEditingRealtime({
         isConnectedRef.current = false;
       }
     };
-  }, [attachmentId, onDocumentUpdated, onEditorJoined, onEditorLeft]);
+  }, [attachmentId, accessToken, onDocumentUpdated, onEditorJoined, onEditorLeft]);
 
   const isConnected = useCallback(() => isConnectedRef.current, []);
 
