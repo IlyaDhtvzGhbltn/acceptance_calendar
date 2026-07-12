@@ -9,6 +9,7 @@ using AcceptanceSystem.Application.Features.Attachments.Queries.GetInfo;
 using AcceptanceSystem.Application.Features.EditingSessions.Commands.Start;
 using AcceptanceSystem.Application.Features.EditingSessions.Commands.End;
 using AcceptanceSystem.Application.Features.EditingSessions.Queries.GetEditors;
+using AcceptanceSystem.Application.Common.Interfaces;
 using AcceptanceSystem.Domain.Enums;
 using AcceptanceSystem.Web.Extensions;
 using AcceptanceSystem.Web.Models;
@@ -18,6 +19,7 @@ using MediatR;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.SignalR;
+using Microsoft.EntityFrameworkCore;
 using System.Security.Claims;
 using System.Text.Json.Serialization;
 
@@ -29,14 +31,16 @@ public class AttachmentsController : ControllerBase
 {
     private readonly ISender _sender;
     private readonly IHubContext<EditingHub> _editingHub;
+    private readonly IApplicationDbContext _context;
     private static readonly Dictionary<Guid, DateTime> LastSuccessfulSaveTime = new();
     private static readonly Dictionary<Guid, TaskCompletionSource<bool>> PendingSaveRequests = new();
     private static readonly object PendingSaveLock = new();
 
-    public AttachmentsController(ISender sender, IHubContext<EditingHub> editingHub)
+    public AttachmentsController(ISender sender, IHubContext<EditingHub> editingHub, IApplicationDbContext context)
     {
         _sender = sender;
         _editingHub = editingHub;
+        _context = context;
     }
 
     // --- Upload (раздельные маршруты по уровню: точное владение проверяет резолвер) ---
@@ -256,6 +260,29 @@ public class AttachmentsController : ControllerBase
         if (callback.Status == 2 || callback.Status == 6)
         {
             // MUSTSAVE or FORCESAVE
+            // Update LastActivityAt for all active sessions (indicates document is being edited)
+            try
+            {
+                var activeSessions = await _context.EditingSessions
+                    .Where(e => e.AttachmentId == id)
+                    .ToListAsync(ct);
+                
+                if (activeSessions.Any())
+                {
+                    Console.WriteLine($"[ONLYOFFICE] Updating LastActivityAt for {activeSessions.Count} active sessions");
+                    foreach (var session in activeSessions)
+                    {
+                        session.LastActivityAt = DateTime.UtcNow;
+                    }
+                    await _context.SaveChangesAsync(ct);
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[ONLYOFFICE] Warning: Could not update session activity: {ex.Message}");
+                // Don't fail the callback if we can't update sessions
+            }
+
             if (!string.IsNullOrEmpty(callback.Url))
             {
                 // Has URL - download and save the file
@@ -424,10 +451,51 @@ public class AttachmentsController : ControllerBase
             return Unauthorized(ApiResponse<object>.Fail("Auth.InvalidContext", "Invalid user context"));
         }
         
-        var userName = userNameClaim ?? "Unknown User";
+        // If username is missing from JWT claims, try to get it from database
+        var userName = userNameClaim;
+        if (string.IsNullOrEmpty(userName))
+        {
+            // Try to get user name from database using LINQ
+            var user = await _context.Users
+                .AsNoTracking()
+                .FirstOrDefaultAsync(u => u.Id == userId, ct);
+            
+            if (user != null)
+            {
+                userName = user.FullName;
+            }
+            else
+            {
+                // Fallback: generate a placeholder name from userId
+                // This should rarely happen - indicates missing user in database
+                userName = $"Unknown {userId:N}".Substring(0, 16);
+                Console.WriteLine($"[COLLAB] Warning: User {userId} not found in database for editing session");
+            }
+        }
         
         var result = await _sender.Send(
             new StartEditingSessionCommand(id, userId, userName), ct);
+        
+        // Notify other editors through WebSocket if this is a new editor joining
+        if (result.IsNewEditor)
+        {
+            try
+            {
+                await _editingHub.Clients.Group($"document-{id}")
+                    .SendAsync("EditorJoined", new
+                    {
+                        attachmentId = id.ToString(),
+                        userId = userId,
+                        userName = userName,
+                        timestamp = DateTime.UtcNow
+                    }, ct);
+                Console.WriteLine($"[COLLAB] ✓ Sent EditorJoined notification for {userName}");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[COLLAB] ⚠️ Error sending EditorJoined notification: {ex.Message}");
+            }
+        }
         
         return Ok(new
         {
@@ -449,11 +517,62 @@ public class AttachmentsController : ControllerBase
         var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
         if (string.IsNullOrEmpty(userIdClaim) || !Guid.TryParse(userIdClaim, out var userId))
         {
+            Console.WriteLine($"[COLLAB] ✗ EndEditing called without valid auth for attachment {id}");
             return Unauthorized(ApiResponse<object>.Fail("Auth.InvalidContext", "Invalid user context"));
         }
 
+        Console.WriteLine($"[COLLAB] EndEditing called: user={userId}, attachment={id}");
+        
+        // Get user name before deleting session
+        var userNameClaim = User.FindFirst(ClaimTypes.Name)?.Value;
+        var userName = userNameClaim;
+        if (string.IsNullOrEmpty(userName))
+        {
+            // Try to get user name from database using LINQ
+            var user = await _context.Users
+                .AsNoTracking()
+                .FirstOrDefaultAsync(u => u.Id == userId, ct);
+            
+            if (user != null)
+            {
+                userName = user.FullName;
+            }
+            else
+            {
+                userName = $"Unknown {userId:N}".Substring(0, 16);
+            }
+        }
+        
         var result = await _sender.Send(
             new EndEditingSessionCommand(id, userId), ct);
+        
+        if (result.Success)
+        {
+            Console.WriteLine($"[COLLAB] ✓ Session ended for user {userId} ({userName}) on attachment {id}");
+            Console.WriteLine($"[COLLAB] Remaining editors: {result.RemainingEditors?.Count ?? 0}");
+            
+            // Notify other editors through WebSocket that this editor left
+            try
+            {
+                await _editingHub.Clients.Group($"document-{id}")
+                    .SendAsync("EditorLeft", new
+                    {
+                        attachmentId = id.ToString(),
+                        userId = userId,
+                        userName = userName,
+                        timestamp = DateTime.UtcNow
+                    }, ct);
+                Console.WriteLine($"[COLLAB] ✓ Sent EditorLeft notification for {userName}");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[COLLAB] ⚠️ Error sending EditorLeft notification: {ex.Message}");
+            }
+        }
+        else
+        {
+            Console.WriteLine($"[COLLAB] ⚠️ No session found to end for user {userId} ({userName}) on attachment {id}");
+        }
         
         return Ok(new
         {

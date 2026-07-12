@@ -3,7 +3,7 @@ import { DownloadOutlined, SaveOutlined } from '@ant-design/icons';
 import { useState, useEffect, useRef } from 'react';
 import type { AttachmentDto } from '../../api/types';
 import { downloadFile } from '../../utils/downloadFile';
-import { downloadAttachment, waitForAttachmentSave, startEditingSession, endEditingSession, getAttachmentInfo } from '../../api/attachments';
+import { downloadAttachment, waitForAttachmentSave, startEditingSession, endEditingSession, getAttachmentInfo, getEditorsForAttachment } from '../../api/attachments';
 import { useUpdateAttachment } from '../../hooks/useAttachments';
 import { useEditingRealtime } from '../../hooks/useEditingRealtime';
 import type { Editor } from '../../api/attachments';
@@ -108,6 +108,7 @@ export default function FileViewerModal({
   const lastFileVersionRef = useRef<string>(''); // Track file version via updatedAt timestamp
   const lastOurSaveTimeRef = useRef<number>(0); // Track when WE saved to ignore our own changes in polling
   const isReloadingRef = useRef(false); // Guard to prevent concurrent reloads
+  const sessionInitializedRef = useRef<string>(''); // Track if session already started for this attachment
 
   // Real-time synchronization hook
   useEditingRealtime({
@@ -139,13 +140,56 @@ export default function FileViewerModal({
     },
     onEditorJoined: (event) => {
       console.log('[FileViewerModal] Editor joined:', event.userName);
-      // Could refresh the editor list here if needed
+      // Refresh the editor list when someone joins
+      getEditorsForAttachment(attachment?.id || '').then(result => {
+        setEditors(result.editors);
+        console.log('[FileViewerModal] Updated editor list after join:', result.editors);
+      }).catch(err => {
+        console.warn('[FileViewerModal] Could not refresh editor list:', err);
+      });
     },
     onEditorLeft: (event) => {
       console.log('[FileViewerModal] Editor left:', event.userName);
-      // Could refresh the editor list here if needed
+      // Refresh the editor list when someone leaves
+      getEditorsForAttachment(attachment?.id || '').then(result => {
+        setEditors(result.editors);
+        console.log('[FileViewerModal] Updated editor list after left:', result.editors);
+      }).catch(err => {
+        console.warn('[FileViewerModal] Could not refresh editor list:', err);
+      });
     },
   });
+
+  // Clean up session when page unloads (user closes browser/tab)
+  useEffect(() => {
+    const handleBeforeUnload = () => {
+      if (sessionInitializedRef.current) {
+        const attachmentId = sessionInitializedRef.current;
+        console.log('[FileViewerModal] Page unloading - ending session for:', attachmentId);
+        // Try to send cleanup request with keep-alive to ensure it goes through
+        // This is best-effort - not guaranteed to complete before page closes
+        try {
+          fetch(`/api/attachments/${attachmentId}/editing/end`, {
+            method: 'POST',
+            keepalive: true, // Allow request to complete even if page unloads
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: '{}',
+          }).catch(err => {
+            console.warn('[FileViewerModal] Could not send unload cleanup:', err);
+          });
+        } catch (err) {
+          console.warn('[FileViewerModal] Error in unload handler:', err);
+        }
+      }
+    };
+
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
+  }, []);
 
   // DEBUG: Log component state
   useEffect(() => {
@@ -200,17 +244,28 @@ export default function FileViewerModal({
     }
   }, [documentServerUrl, antdMessage]);
 
+  // End editing session when modal closes
   useEffect(() => {
     if (!open) {
-      console.log('[FileViewerModal] Modal closed');
+      console.log('[FileViewerModal] Modal closed - ending editing session');
       // End editing session if it was started
       if (attachment && sessionKey) {
-        endEditingSession(attachment.id).catch(err => {
-          console.error('[FileViewerModal] Error ending editing session:', err);
-        });
-        setSessionKey(null);
-        setEditors([]);
+        console.log('[FileViewerModal] Calling endEditingSession for attachment:', attachment.id);
+        endEditingSession(attachment.id)
+          .then(() => {
+            console.log('[FileViewerModal] ✓ Editing session ended successfully');
+          })
+          .catch(err => {
+            console.error('[FileViewerModal] ✗ Error ending editing session:', err);
+          });
       }
+      // Reset all session state
+      setSessionKey(null);
+      setEditors([]);
+      sessionInitializedRef.current = ''; // Allow next open to reinitialize
+      lastFileVersionRef.current = '';
+      lastOurSaveTimeRef.current = 0;
+      lastRemoteUpdateRef.current = '';
       return;
     }
 
@@ -227,11 +282,29 @@ export default function FileViewerModal({
     });
 
     const initializeSession = async () => {
+      // If we had a session for a DIFFERENT attachment, end it first
+      if (sessionInitializedRef.current && sessionInitializedRef.current !== attachment.id) {
+        console.log('[FileViewerModal] Attachment changed - ending previous session');
+        try {
+          await endEditingSession(sessionInitializedRef.current);
+          console.log('[FileViewerModal] ✓ Previous session ended');
+        } catch (err) {
+          console.warn('[FileViewerModal] Could not end previous session:', err);
+        }
+      }
+
+      // Only start session once per attachment - avoid duplicate sessions on rerenders
+      if (sessionInitializedRef.current === attachment.id) {
+        console.log('[FileViewerModal] Session already initialized for this attachment');
+        return;
+      }
+
       // Start editing session if in edit mode and file is editable
       if (canEdit && isEditableFormat(attachment.originalName)) {
         try {
           console.log('[FileViewerModal] Starting editing session...');
           const result = await startEditingSession(attachment.id);
+          sessionInitializedRef.current = attachment.id; // Mark as initialized
           setSessionKey(result.sessionKey);
           setEditors(result.editors);
           console.log('[FileViewerModal] Editing session started:', {
@@ -254,7 +327,14 @@ export default function FileViewerModal({
     initializeSession();
 
     return () => {
-      // Cleanup on unmount
+      // Cleanup on unmount or when attachment changes
+      // Make sure to end session if modal is still open but attachment changed
+      if (open && sessionInitializedRef.current && attachment?.id) {
+        console.log('[FileViewerModal] Cleanup: ending session due to unmount or attachment change');
+        endEditingSession(sessionInitializedRef.current).catch(err => {
+          console.warn('[FileViewerModal] Could not end session in cleanup:', err);
+        });
+      }
     };
   }, [open, attachment?.id, canEdit]);
 

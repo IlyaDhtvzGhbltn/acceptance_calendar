@@ -9,7 +9,8 @@ public record StartEditingSessionCommand(
 
 public record StartEditingSessionResult(
     string SessionKey,
-    List<EditorInfo> Editors);
+    List<EditorInfo> Editors,
+    bool IsNewEditor);
 
 public record EditorInfo(
     Guid UserId,
