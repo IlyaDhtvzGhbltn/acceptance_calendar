@@ -1,10 +1,9 @@
 import { Modal, Button, Spin, App, Alert } from 'antd';
-import { DownloadOutlined, SaveOutlined } from '@ant-design/icons';
+import { DownloadOutlined } from '@ant-design/icons';
 import { useState, useEffect, useRef } from 'react';
 import type { AttachmentDto } from '../../api/types';
 import { downloadFile } from '../../utils/downloadFile';
-import { downloadAttachment, waitForAttachmentSave, startEditingSession, endEditingSession, getAttachmentInfo, getEditorsForAttachment } from '../../api/attachments';
-import { useUpdateAttachment } from '../../hooks/useAttachments';
+import { downloadAttachment, startEditingSession, endEditingSession, getAttachmentInfo, getEditorsForAttachment } from '../../api/attachments';
 import { useEditingRealtime } from '../../hooks/useEditingRealtime';
 import { useAuthStore } from '../../stores/authStore';
 import type { Editor } from '../../api/attachments';
@@ -96,21 +95,15 @@ export default function FileViewerModal({
   const { message: antdMessage } = App.useApp();
   const currentUser = useAuthStore(state => state.user);
   const [loading, setLoading] = useState(false);
-  const [isSaving, setIsSaving] = useState(false);
   const [imageUrl, setImageUrl] = useState<string>('');
   const [showImagePreview, setShowImagePreview] = useState(false);
   const editorRef = useRef<HTMLDivElement>(null);
   const [showEditor, setShowEditor] = useState(false);
   const editorInstanceRef = useRef<any>(null);
-  const updateAttachment = useUpdateAttachment();
   const [sessionKey, setSessionKey] = useState<string | null>(null);
   const sessionKeyRef = useRef<string | null>(null); // Ref mirror so loadDocumentInEditor always reads latest value
   const [editors, setEditors] = useState<Editor[]>([]);
-  const [remoteUpdatePending, setRemoteUpdatePending] = useState(false);
-  const lastRemoteUpdateRef = useRef<string>('');
-  const lastFileVersionRef = useRef<string>(''); // Track file version via updatedAt timestamp
-  const lastOurSaveTimeRef = useRef<number>(0); // Track when WE saved to ignore our own changes in polling
-  const isReloadingRef = useRef(false); // Guard to prevent concurrent reloads
+  const lastFileVersionRef = useRef<string>(''); // Track file version to initialize editor
   const sessionInitializedRef = useRef<string>(''); // Track if session already started for this attachment
 
   // Real-time synchronization hook
@@ -127,7 +120,6 @@ export default function FileViewerModal({
 
       // Another user saved. Show notification.
       antdMessage.info(`Документ обновлён пользователем ${event.updatedByUserName}`);
-      setRemoteUpdatePending(true);
     },
     onEditorJoined: (event) => {
       console.log('[FileViewerModal] Editor joined:', event.userName);
@@ -199,9 +191,8 @@ export default function FileViewerModal({
       open,
       canEdit,
       showEditor,
-      isSaving,
     });
-  }, [attachment?.id, open, canEdit, showEditor, isSaving]);
+  }, [attachment?.id, open, canEdit, showEditor]);
 
   useEffect(() => {
     // Load ONLYOFFICE API script when component mounts
@@ -267,8 +258,6 @@ export default function FileViewerModal({
       setEditors([]);
       sessionInitializedRef.current = ''; // Allow next open to reinitialize
       lastFileVersionRef.current = '';
-      lastOurSaveTimeRef.current = 0;
-      lastRemoteUpdateRef.current = '';
       return;
     }
 
@@ -370,39 +359,6 @@ export default function FileViewerModal({
       console.log('[FileViewerModal] Stopped polling for editors list');
     };
   }, [open, attachment?.id, editors]);
-
-  // Polling for remote file updates (when other users save)
-  useEffect(() => {
-    if (!open || !showEditor || !attachment || isSaving) {
-      return;
-    }
-
-    console.log('[FileViewerModal] Starting polling for remote updates');
-
-    const pollingInterval = setInterval(async () => {
-      try {
-        const info = await getAttachmentInfo(attachment.id);
-        const currentVersion = info.updatedAt;
-        if (lastFileVersionRef.current && lastFileVersionRef.current !== currentVersion) {
-          // Version changed. Since ONLYOFFICE editor is open, it handles collaborative sync
-          // internally — no need to show a notification or reload the editor.
-          console.log('[FileViewerModal] File version changed silently:', lastFileVersionRef.current, '→', currentVersion);
-          lastFileVersionRef.current = currentVersion;
-        } else if (!lastFileVersionRef.current) {
-          // First check, just store the version
-          lastFileVersionRef.current = currentVersion;
-          console.log('[FileViewerModal] Initial file version:', currentVersion);
-        }
-      } catch (err) {
-        console.warn('[FileViewerModal] Polling error:', err);
-      }
-    }, 2000); // Poll every 2 seconds
-
-    return () => {
-      clearInterval(pollingInterval);
-      console.log('[FileViewerModal] Polling stopped');
-    };
-  }, [open, showEditor, attachment?.id, isSaving]);
 
   const loadDocumentInEditor = async () => {
     if (!attachment) {
@@ -596,13 +552,8 @@ export default function FileViewerModal({
             loadDocumentInEditor();
           },
           onRequestClose: () => {
-            console.log('[FileViewerModal] Editor close requested, isSaving=', isSaving);
-            // Don't close modal if save is in progress - handleSave will close after backend confirms
-            if (!isSaving) {
-              onClose();
-            } else {
-              console.log('[FileViewerModal] Save in progress, not closing modal');
-            }
+            console.log('[FileViewerModal] Editor close requested');
+            onClose();
           },
         },
       };
@@ -649,85 +600,6 @@ export default function FileViewerModal({
     }
   };
 
-  const handleSave = async () => {
-    console.log('[FileViewerModal] ⚡ SAVE BUTTON CLICKED!!!', {
-      attachment: attachment?.id,
-      canEdit,
-      showEditor,
-      isSaving,
-      editorRef: !!editorRef.current,
-      editorInstance: !!editorInstanceRef.current,
-    });
-    setIsSaving(true);
-
-    if (!attachment) {
-      console.warn('[FileViewerModal] No attachment!');
-      setIsSaving(false);
-      return;
-    }
-
-    if (editorInstanceRef.current && typeof editorInstanceRef.current.serviceCommand === 'function') {
-      try {
-        console.log('[FileViewerModal] Step 1: Sending /wait-for-save to backend...');
-        // Отправляем /wait-for-save БЕЗ await
-        const savePromise = waitForAttachmentSave(attachment.id);
-        
-        console.log('[FileViewerModal] Step 1b: Waiting 500ms for backend to create listener...');
-        // CRITICAL: Ждем 500ms чтобы сервер успел создать TaskCompletionSource и слушать callback
-        await new Promise(resolve => setTimeout(resolve, 500));
-        
-        console.log('[FileViewerModal] Step 2: Closing editor to finalize save');
-        antdMessage.destroy();
-        antdMessage.loading('Сохраняю документ...');
-        
-        // Close editor - OnlyOffice will send final callback with status=4 and the saved file
-        console.log('[FileViewerModal] Destroying editor to trigger final save callback');
-        try {
-          editorInstanceRef.current.destroyEditor();
-          console.log('[FileViewerModal] Editor destroyed, waiting for OnlyOffice callback...');
-        } catch (err) {
-          console.error('[FileViewerModal] destroyEditor error:', err);
-          throw err;
-        }
-        
-        console.log('[FileViewerModal] Step 3: Waiting for backend callback confirmation...');
-        const result = await savePromise;
-        
-        antdMessage.destroy();
-        
-        if (result.saved) {
-          console.log('[FileViewerModal] Step 4: ✓ Backend confirmed, closing');
-          antdMessage.success('Файл успешно сохранен!');
-          
-          // Mark that WE just saved - polling will ignore our own changes for next 5 sec
-          lastOurSaveTimeRef.current = Date.now();
-          
-          // Update file version to avoid false-positive remote update detection
-          try {
-            const updatedInfo = await getAttachmentInfo(attachment.id);
-            lastFileVersionRef.current = updatedInfo.updatedAt;
-          } catch (err) {
-            console.warn('[FileViewerModal] Could not update file version after save:', err);
-          }
-          
-          setTimeout(() => {
-            setIsSaving(false);
-            onClose();
-          }, 500);
-        } else {
-          console.warn('[FileViewerModal] Backend save failed');
-          antdMessage.error('Ошибка сохранения файла');
-          setIsSaving(false);
-        }
-      } catch (error) {
-        console.error('[FileViewerModal] Save error:', error);
-        setIsSaving(false);
-        antdMessage.destroy();
-        antdMessage.error('Ошибка: ' + (error instanceof Error ? error.message : 'неизвестная ошибка'));
-      }
-    }
-  };
-
   if (!attachment) return null;
 
   const canEditFile = canEdit && isEditableFormat(attachment.originalName);
@@ -764,24 +636,9 @@ export default function FileViewerModal({
         onCancel={onClose}
         wrapperClassName="file-viewer-modal"
         footer={showEditor ? [
-          <Button key="close" onClick={onClose} disabled={isSaving}>
+          <Button key="close" onClick={onClose}>
             Закрыть
           </Button>,
-          ...(canEdit ? [
-            <Button
-              key="save"
-              type="primary"
-              icon={<SaveOutlined />}
-              loading={isSaving}
-              disabled={isSaving}
-              onClick={() => {
-                console.log('[FileViewerModal] Save button onClick fired');
-                handleSave();
-              }}
-            >
-              {isSaving ? 'Сохраняется...' : 'Сохранить'}
-            </Button>,
-          ] : []),
         ] : [
           <Button key="close" onClick={onClose}>
             Закрыть
