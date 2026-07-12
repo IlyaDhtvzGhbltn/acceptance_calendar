@@ -7,6 +7,7 @@ using AcceptanceSystem.Infrastructure.Auth;
 using AcceptanceSystem.Infrastructure.Persistence;
 using AcceptanceSystem.Domain.Constants;
 using AcceptanceSystem.Web.Middleware;
+using AcceptanceSystem.Web.Hubs;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.EntityFrameworkCore;
 using AcceptanceSystem.Web.Services;
@@ -67,6 +68,9 @@ builder.Services.AddControllers()
     {
         options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter());
     });
+
+// Add SignalR for real-time collaborative editing
+builder.Services.AddSignalR();
 
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(options =>
@@ -159,6 +163,7 @@ app.UseAuthentication();
 app.UseAuthorization();
 
 app.MapControllers();
+app.MapHub<EditingHub>("/hubs/editing");
 app.MapHealthChecks("/healthz");
 
 app.Run();

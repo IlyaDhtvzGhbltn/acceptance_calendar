@@ -505,6 +505,56 @@ namespace AcceptanceSystem.Infrastructure.Persistence.Migrations
                     b.ToTable("document_types", (string)null);
                 });
 
+            modelBuilder.Entity("AcceptanceSystem.Domain.Entities.EditingSession", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<Guid>("AttachmentId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("attachment_id");
+
+                    b.Property<DateTime>("LastActivityAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("last_activity_at");
+
+                    b.Property<string>("SessionKey")
+                        .IsRequired()
+                        .HasMaxLength(255)
+                        .HasColumnType("character varying(255)")
+                        .HasColumnName("session_key");
+
+                    b.Property<DateTime>("StartedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("started_at");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("user_id");
+
+                    b.Property<string>("UserName")
+                        .IsRequired()
+                        .HasMaxLength(255)
+                        .HasColumnType("character varying(255)")
+                        .HasColumnName("user_name");
+
+                    b.HasKey("Id")
+                        .HasName("pk_editing_sessions");
+
+                    b.HasIndex("AttachmentId")
+                        .HasDatabaseName("ix_editing_sessions_attachment_id");
+
+                    b.HasIndex("StartedAt")
+                        .HasDatabaseName("ix_editing_sessions_started_at");
+
+                    b.HasIndex("UserId")
+                        .HasDatabaseName("ix_editing_sessions_user_id");
+
+                    b.ToTable("editing_sessions", (string)null);
+                });
+
             modelBuilder.Entity("AcceptanceSystem.Domain.Entities.EmailOutbox", b =>
                 {
                     b.Property<Guid>("Id")
@@ -1161,6 +1211,27 @@ namespace AcceptanceSystem.Infrastructure.Persistence.Migrations
                         .HasConstraintName("fk_contracts_users_owner_id");
 
                     b.Navigation("Owner");
+                });
+
+            modelBuilder.Entity("AcceptanceSystem.Domain.Entities.EditingSession", b =>
+                {
+                    b.HasOne("AcceptanceSystem.Domain.Entities.Attachment", "Attachment")
+                        .WithMany()
+                        .HasForeignKey("AttachmentId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_editing_sessions_attachments_attachment_id");
+
+                    b.HasOne("AcceptanceSystem.Domain.Entities.User", "User")
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired()
+                        .HasConstraintName("fk_editing_sessions_users_user_id");
+
+                    b.Navigation("Attachment");
+
+                    b.Navigation("User");
                 });
 
             modelBuilder.Entity("AcceptanceSystem.Domain.Entities.EmailOutbox", b =>

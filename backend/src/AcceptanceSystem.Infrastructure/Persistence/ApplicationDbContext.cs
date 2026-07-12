@@ -30,6 +30,7 @@ public class ApplicationDbContext : DbContext, IApplicationDbContext
     public DbSet<AcceptanceEvent> Events => Set<AcceptanceEvent>();
     public DbSet<Notification> Notifications => Set<Notification>();
     public DbSet<EmailOutbox> EmailOutboxEntries => Set<EmailOutbox>();
+    public DbSet<EditingSession> EditingSessions => Set<EditingSession>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {

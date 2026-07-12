@@ -18,6 +18,7 @@ public interface IApplicationDbContext
     DbSet<AcceptanceEvent> Events { get; }
     DbSet<Notification> Notifications { get; }
     DbSet<EmailOutbox> EmailOutboxEntries { get; }
+    DbSet<EditingSession> EditingSessions { get; }
 
     Task<int> SaveChangesAsync(CancellationToken cancellationToken = default);
 }

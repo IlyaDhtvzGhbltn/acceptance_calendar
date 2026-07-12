@@ -6,13 +6,19 @@ using AcceptanceSystem.Application.Features.Attachments.Common;
 using AcceptanceSystem.Application.Features.Attachments.Queries.Download;
 using AcceptanceSystem.Application.Features.Attachments.Queries.GetByOwner;
 using AcceptanceSystem.Application.Features.Attachments.Queries.GetInfo;
+using AcceptanceSystem.Application.Features.EditingSessions.Commands.Start;
+using AcceptanceSystem.Application.Features.EditingSessions.Commands.End;
+using AcceptanceSystem.Application.Features.EditingSessions.Queries.GetEditors;
 using AcceptanceSystem.Domain.Enums;
 using AcceptanceSystem.Web.Extensions;
 using AcceptanceSystem.Web.Models;
 using AcceptanceSystem.Web.Models.Attachments;
+using AcceptanceSystem.Web.Hubs;
 using MediatR;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.SignalR;
+using System.Security.Claims;
 using System.Text.Json.Serialization;
 
 namespace AcceptanceSystem.Web.Controllers;
@@ -22,13 +28,15 @@ namespace AcceptanceSystem.Web.Controllers;
 public class AttachmentsController : ControllerBase
 {
     private readonly ISender _sender;
+    private readonly IHubContext<EditingHub> _editingHub;
     private static readonly Dictionary<Guid, DateTime> LastSuccessfulSaveTime = new();
     private static readonly Dictionary<Guid, TaskCompletionSource<bool>> PendingSaveRequests = new();
     private static readonly object PendingSaveLock = new();
 
-    public AttachmentsController(ISender sender)
+    public AttachmentsController(ISender sender, IHubContext<EditingHub> editingHub)
     {
         _sender = sender;
+        _editingHub = editingHub;
     }
 
     // --- Upload (раздельные маршруты по уровню: точное владение проверяет резолвер) ---
@@ -247,26 +255,34 @@ public class AttachmentsController : ControllerBase
         // Status codes: 1=editing, 2=mustsave, 3=corrupted, 4=closed, 6=forcesave
         if (callback.Status == 2 || callback.Status == 6)
         {
-            // MUSTSAVE or FORCESAVE - must have URL to save
-            if (string.IsNullOrEmpty(callback.Url))
+            // MUSTSAVE or FORCESAVE
+            if (!string.IsNullOrEmpty(callback.Url))
             {
-                Console.WriteLine($"[ONLYOFFICE] ⚠️ Status={statusName} but no URL provided - cannot save");
-                return Ok(new { error = 1 });
+                // Has URL - download and save the file
+                Console.WriteLine($"[ONLYOFFICE] ⚡ Processing save: status={statusName}, saving file");
+                await SaveFileFromUrl(id, callback.Url, ct);
             }
-
-            Console.WriteLine($"[ONLYOFFICE] ⚡ Processing save: status={statusName}");
-            await SaveFileFromUrl(id, callback.Url, ct);
-            
-            // Notify frontend that save is complete
-            lock (PendingSaveLock)
+            else
             {
-                if (PendingSaveRequests.TryGetValue(id, out var tcs))
+                // No URL - file might not have changed (especially for periodic forcesave)
+                Console.WriteLine($"[ONLYOFFICE] ⚠️ Status={statusName} but no URL provided - file unchanged, skipping save");
+            }
+            
+            // For MUSTSAVE (2), notify the waiting frontend
+            if (callback.Status == 2)
+            {
+                lock (PendingSaveLock)
                 {
-                    Console.WriteLine($"[ONLYOFFICE] → Notifying frontend: save complete");
-                    tcs.TrySetResult(true);
-                    PendingSaveRequests.Remove(id);
+                    if (PendingSaveRequests.TryGetValue(id, out var tcs))
+                    {
+                        Console.WriteLine($"[ONLYOFFICE] → Notifying frontend: save complete (status=2)");
+                        tcs.TrySetResult(true);
+                        PendingSaveRequests.Remove(id);
+                    }
                 }
             }
+            // For FORCESAVE (6), just acknowledge without waking frontend (polling will detect changes)
+            Console.WriteLine($"[ONLYOFFICE] ✓ Callback processed: status={statusName}");
             return Ok(new { error = 0 });
         }
         else if (callback.Status == 4)
@@ -341,6 +357,26 @@ public class AttachmentsController : ControllerBase
                 {
                     LastSuccessfulSaveTime[id] = DateTime.UtcNow;
                 }
+
+                // Get current editors to find who made the change
+                var editorsResult = await _sender.Send(new GetEditorsQuery(id), ct);
+                if (editorsResult.Editors.Count > 0)
+                {
+                    // Use first editor as the one who made the change
+                    var editor = editorsResult.Editors[0];
+                    
+                    // Notify all subscribers that document was updated
+                    await _editingHub.Clients.Group($"document-{id}")
+                        .SendAsync("DocumentUpdated", new
+                        {
+                            attachmentId = id,
+                            updatedByUserId = editor.UserId,
+                            updatedByUserName = editor.UserName,
+                            timestamp = DateTime.UtcNow
+                        }, ct);
+                    
+                    Console.WriteLine($"[ONLYOFFICE] 📢 Notified all editors: document updated by {editor.UserName}");
+                }
             }
             else
             {
@@ -366,6 +402,81 @@ public class AttachmentsController : ControllerBase
         var result = await _sender.Send(
             new SetAttachmentDocumentTypeCommand(id, request.DocumentTypeId), ct);
         return result.ToActionResult();
+    }
+
+    // --- Collaborative Editing ---
+    
+    /// <summary>
+    /// Start collaborative editing session for attachment
+    /// </summary>
+    [HttpPost("{id:guid}/editing/start")]
+    [Authorize]
+    [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ApiResponse<object>), StatusCodes.Status401Unauthorized)]
+    public async Task<IActionResult> StartEditing(Guid id, CancellationToken ct)
+    {
+        // Get user ID and name from JWT claims
+        var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+        var userNameClaim = User.FindFirst(ClaimTypes.Name)?.Value;
+        
+        if (string.IsNullOrEmpty(userIdClaim) || !Guid.TryParse(userIdClaim, out var userId))
+        {
+            return Unauthorized(ApiResponse<object>.Fail("Auth.InvalidContext", "Invalid user context"));
+        }
+        
+        var userName = userNameClaim ?? "Unknown User";
+        
+        var result = await _sender.Send(
+            new StartEditingSessionCommand(id, userId, userName), ct);
+        
+        return Ok(new
+        {
+            sessionKey = result.SessionKey,
+            editors = result.Editors.Select(e => new { e.UserId, e.UserName, e.JoinedAt }).ToList()
+        });
+    }
+
+    /// <summary>
+    /// End collaborative editing session
+    /// </summary>
+    [HttpPost("{id:guid}/editing/end")]
+    [Authorize]
+    [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ApiResponse<object>), StatusCodes.Status401Unauthorized)]
+    public async Task<IActionResult> EndEditing(Guid id, CancellationToken ct)
+    {
+        // Get user ID from JWT claims
+        var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+        if (string.IsNullOrEmpty(userIdClaim) || !Guid.TryParse(userIdClaim, out var userId))
+        {
+            return Unauthorized(ApiResponse<object>.Fail("Auth.InvalidContext", "Invalid user context"));
+        }
+
+        var result = await _sender.Send(
+            new EndEditingSessionCommand(id, userId), ct);
+        
+        return Ok(new
+        {
+            success = result.Success,
+            editors = result.RemainingEditors?.Select(e => new { e.UserId, e.UserName, e.JoinedAt }).ToList()
+        });
+    }
+
+    /// <summary>
+    /// Get list of active editors for attachment
+    /// </summary>
+    [HttpGet("{id:guid}/editing/editors")]
+    [AllowAnonymous]
+    [ProducesResponseType(typeof(object), StatusCodes.Status200OK)]
+    public async Task<IActionResult> GetEditors(Guid id, CancellationToken ct)
+    {
+        var result = await _sender.Send(new GetEditorsQuery(id), ct);
+        
+        return Ok(new
+        {
+            sessionKey = result.SessionKey,
+            editors = result.Editors.Select(e => new { e.UserId, e.UserName, e.JoinedAt }).ToList()
+        });
     }
 
     private async Task<IActionResult> UploadAsync(

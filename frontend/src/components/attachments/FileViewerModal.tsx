@@ -3,8 +3,10 @@ import { DownloadOutlined, SaveOutlined } from '@ant-design/icons';
 import { useState, useEffect, useRef } from 'react';
 import type { AttachmentDto } from '../../api/types';
 import { downloadFile } from '../../utils/downloadFile';
-import { downloadAttachment, waitForAttachmentSave } from '../../api/attachments';
+import { downloadAttachment, waitForAttachmentSave, startEditingSession, endEditingSession, getAttachmentInfo } from '../../api/attachments';
 import { useUpdateAttachment } from '../../hooks/useAttachments';
+import { useEditingRealtime } from '../../hooks/useEditingRealtime';
+import type { Editor } from '../../api/attachments';
 
 // Add CSS for fullscreen modal
 const modalStyles = `
@@ -99,6 +101,51 @@ export default function FileViewerModal({
   const [showEditor, setShowEditor] = useState(false);
   const editorInstanceRef = useRef<any>(null);
   const updateAttachment = useUpdateAttachment();
+  const [sessionKey, setSessionKey] = useState<string | null>(null);
+  const [editors, setEditors] = useState<Editor[]>([]);
+  const [remoteUpdatePending, setRemoteUpdatePending] = useState(false);
+  const lastRemoteUpdateRef = useRef<string>('');
+  const lastFileVersionRef = useRef<string>(''); // Track file version via updatedAt timestamp
+  const lastOurSaveTimeRef = useRef<number>(0); // Track when WE saved to ignore our own changes in polling
+  const isReloadingRef = useRef(false); // Guard to prevent concurrent reloads
+
+  // Real-time synchronization hook
+  useEditingRealtime({
+    attachmentId: attachment?.id,
+    onDocumentUpdated: (event) => {
+      // Avoid processing our own updates
+      if (lastRemoteUpdateRef.current === `${event.timestamp}-${event.updatedByUserId}`) {
+        lastRemoteUpdateRef.current = '';
+        return;
+      }
+
+      console.log('[FileViewerModal] Document updated by:', event.updatedByUserName);
+      
+      // Mark that there's a pending remote update
+      setRemoteUpdatePending(true);
+      
+      // Show notification
+      antdMessage.info(`${event.updatedByUserName} обновил документ`);
+      
+      // Reload document if editor is open
+      if (showEditor && editorInstanceRef.current) {
+        console.log('[FileViewerModal] Reloading document in editor...');
+        // We'll reload the document by calling loadDocumentInEditor after a short delay
+        setTimeout(() => {
+          loadDocumentInEditor();
+          setRemoteUpdatePending(false);
+        }, 500);
+      }
+    },
+    onEditorJoined: (event) => {
+      console.log('[FileViewerModal] Editor joined:', event.userName);
+      // Could refresh the editor list here if needed
+    },
+    onEditorLeft: (event) => {
+      console.log('[FileViewerModal] Editor left:', event.userName);
+      // Could refresh the editor list here if needed
+    },
+  });
 
   // DEBUG: Log component state
   useEffect(() => {
@@ -156,6 +203,14 @@ export default function FileViewerModal({
   useEffect(() => {
     if (!open) {
       console.log('[FileViewerModal] Modal closed');
+      // End editing session if it was started
+      if (attachment && sessionKey) {
+        endEditingSession(attachment.id).catch(err => {
+          console.error('[FileViewerModal] Error ending editing session:', err);
+        });
+        setSessionKey(null);
+        setEditors([]);
+      }
       return;
     }
 
@@ -171,13 +226,96 @@ export default function FileViewerModal({
       isEditableFormat: isEditableFormat(attachment.originalName),
     });
 
-    // Small delay to ensure DOM is ready
-    const timer = setTimeout(() => {
-      loadDocumentInEditor();
-    }, 100);
+    const initializeSession = async () => {
+      // Start editing session if in edit mode and file is editable
+      if (canEdit && isEditableFormat(attachment.originalName)) {
+        try {
+          console.log('[FileViewerModal] Starting editing session...');
+          const result = await startEditingSession(attachment.id);
+          setSessionKey(result.sessionKey);
+          setEditors(result.editors);
+          console.log('[FileViewerModal] Editing session started:', {
+            sessionKey: result.sessionKey,
+            editors: result.editors,
+          });
+        } catch (err) {
+          console.error('[FileViewerModal] Error starting editing session:', err);
+          antdMessage.error('Не удалось начать сеанс редактирования');
+          return;
+        }
+      }
 
-    return () => clearTimeout(timer);
-  }, [open, attachment?.id]);
+      // Small delay to ensure DOM is ready
+      setTimeout(() => {
+        loadDocumentInEditor();
+      }, 100);
+    };
+
+    initializeSession();
+
+    return () => {
+      // Cleanup on unmount
+    };
+  }, [open, attachment?.id, canEdit]);
+
+  // Polling for remote file updates (when other users save)
+  useEffect(() => {
+    if (!open || !showEditor || !attachment || isSaving) {
+      return;
+    }
+
+    console.log('[FileViewerModal] Starting polling for remote updates');
+
+    const pollingInterval = setInterval(async () => {
+      try {
+        const info = await getAttachmentInfo(attachment.id);
+        const currentVersion = info.updatedAt;
+        const now = Date.now();
+
+        // Check if this is a change from ANOTHER user (not from our own recent save)
+        // Ignore changes within 5 seconds of our save to avoid reloading our own changes
+        const timeSinceOurSave = now - lastOurSaveTimeRef.current;
+        const isOurOwnChange = timeSinceOurSave < 5000;
+
+        if (lastFileVersionRef.current && lastFileVersionRef.current !== currentVersion) {
+          if (isOurOwnChange) {
+            console.log('[FileViewerModal] ℹ️ File changed but it\'s our recent save, skipping reload');
+            lastFileVersionRef.current = currentVersion;
+            return;
+          }
+
+          // Prevent concurrent reloads
+          if (isReloadingRef.current) {
+            console.log('[FileViewerModal] ⏳ Reload already in progress, skipping...');
+            return;
+          }
+
+          console.log('[FileViewerModal] 🔄 File updated by another user, reloading...');
+          console.log('[FileViewerModal] Version changed:', lastFileVersionRef.current, '→', currentVersion);
+
+          antdMessage.info('Документ обновлён другим пользователем');
+          
+          // Reload the document
+          isReloadingRef.current = true;
+          setTimeout(() => {
+            loadDocumentInEditor();
+            isReloadingRef.current = false;
+          }, 500);
+        } else if (!lastFileVersionRef.current) {
+          // First check, just store the version
+          lastFileVersionRef.current = currentVersion;
+          console.log('[FileViewerModal] Initial file version:', currentVersion);
+        }
+      } catch (err) {
+        console.warn('[FileViewerModal] Polling error:', err);
+      }
+    }, 2000); // Poll every 2 seconds
+
+    return () => {
+      clearInterval(pollingInterval);
+      console.log('[FileViewerModal] Polling stopped');
+    };
+  }, [open, showEditor, attachment?.id, isSaving]);
 
   const loadDocumentInEditor = async () => {
     if (!attachment) {
@@ -186,6 +324,20 @@ export default function FileViewerModal({
     }
 
     console.log('[FileViewerModal] Starting document load for:', attachment.originalName);
+
+    // Clean up old editor instance if it exists
+    if (editorInstanceRef.current && typeof editorInstanceRef.current.destroyEditor === 'function') {
+      try {
+        console.log('[FileViewerModal] Cleaning up old editor instance');
+        editorInstanceRef.current.destroyEditor();
+        editorInstanceRef.current = null;
+      } catch (err) {
+        console.warn('[FileViewerModal] Error destroying old editor:', err);
+      }
+    }
+
+    // Clear editor display
+    setShowEditor(false);
 
     try {
       setLoading(true);
@@ -283,7 +435,7 @@ export default function FileViewerModal({
         type: 'desktop',
         document: {
           fileType: ext,
-          key: `${attachment.id}-${Date.now()}`,
+          key: sessionKey || `${attachment.id}-${Date.now()}`,
           title: attachment.originalName,
           url: fileUrl,
           permissions: {
@@ -299,7 +451,8 @@ export default function FileViewerModal({
             name: 'User',
           },
           customization: {
-            autosave: false,
+            autosave: false, // Disabled - we use forcesave instead
+            forcesave: canEditFile, // Periodic forcesave to trigger callbacks every ~10 seconds
             comments: false,
             toolbar: true,
             hideRightMenu: false,
@@ -365,6 +518,15 @@ export default function FileViewerModal({
         editorInstanceRef.current = docEditor;
         setShowEditor(true);
         console.log('[FileViewerModal] ✓ Editor initialized successfully');
+
+        // Update current file version for polling comparison
+        try {
+          const fileInfo = await getAttachmentInfo(attachment.id);
+          lastFileVersionRef.current = fileInfo.updatedAt;
+          console.log('[FileViewerModal] File version updated:', fileInfo.updatedAt);
+        } catch (err) {
+          console.warn('[FileViewerModal] Could not get file version:', err);
+        }
       } catch (initError) {
         console.error('[FileViewerModal] ✗ DocEditor initialization failed:', initError);
         throw new Error(`Failed to initialize editor: ${initError instanceof Error ? initError.message : String(initError)}`);
@@ -372,6 +534,8 @@ export default function FileViewerModal({
     } catch (error) {
       console.error('[FileViewerModal] Fatal error:', error);
       antdMessage.error(`Ошибка: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    } finally {
+      // ALWAYS turn off loading spinner, even if error or reload happened
       setLoading(false);
     }
   };
@@ -438,6 +602,17 @@ export default function FileViewerModal({
           console.log('[FileViewerModal] Step 4: ✓ Backend confirmed, closing');
           antdMessage.success('Файл успешно сохранен!');
           
+          // Mark that WE just saved - polling will ignore our own changes for next 5 sec
+          lastOurSaveTimeRef.current = Date.now();
+          
+          // Update file version to avoid false-positive remote update detection
+          try {
+            const updatedInfo = await getAttachmentInfo(attachment.id);
+            lastFileVersionRef.current = updatedInfo.updatedAt;
+          } catch (err) {
+            console.warn('[FileViewerModal] Could not update file version after save:', err);
+          }
+          
           setTimeout(() => {
             setIsSaving(false);
             onClose();
@@ -468,10 +643,26 @@ export default function FileViewerModal({
     footerButtons: showEditor ? (canEdit ? 'Close + Save' : 'Close only') : 'Close + Download',
   });
 
+  const renderTitle = () => {
+    const mainTitle = `${attachment.originalName}`;
+    if (editors.length > 0 && sessionKey) {
+      const editorsStr = editors.map(e => e.userName).join(', ');
+      return (
+        <div>
+          <div>{mainTitle}</div>
+          <div style={{ fontSize: '12px', color: '#666', marginTop: '4px' }}>
+            👥 Редакторы: {editorsStr}
+          </div>
+        </div>
+      );
+    }
+    return mainTitle;
+  };
+
   return (
     <>
       <Modal
-        title={`${attachment.originalName}`}
+        title={renderTitle()}
         open={open}
         onCancel={onClose}
         wrapperClassName="file-viewer-modal"

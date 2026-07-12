@@ -107,3 +107,37 @@ export async function updateAttachment(
   );
   return response.data;
 }
+
+// --- Collaborative Editing ---
+
+export interface Editor {
+  userId: string;
+  userName: string;
+  joinedAt: string;
+}
+
+export interface EditingSession {
+  sessionKey: string;
+  editors: Editor[];
+}
+
+export async function startEditingSession(id: string): Promise<EditingSession> {
+  const response = await apiClient.post<EditingSession>(
+    `/api/attachments/${id}/editing/start`,
+  );
+  return response.data;
+}
+
+export async function endEditingSession(id: string): Promise<{ success: boolean; editors?: Editor[] }> {
+  const response = await apiClient.post<{ success: boolean; editors?: Editor[] }>(
+    `/api/attachments/${id}/editing/end`,
+  );
+  return response.data;
+}
+
+export async function getEditorsForAttachment(id: string): Promise<EditingSession> {
+  const response = await apiClient.get<EditingSession>(
+    `/api/attachments/${id}/editing/editors`,
+  );
+  return response.data;
+}
