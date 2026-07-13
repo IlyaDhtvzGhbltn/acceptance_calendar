@@ -48,6 +48,21 @@ services:
     depends_on:
       - backend
 
+  onlyoffice:
+    image: onlyoffice/documentserver:latest
+    container_name: onlyoffice-ds
+    environment:
+      - JWT_ENABLED=false
+      - ALLOW_PRIVATE_IP_ADDRESS=true
+    ports:
+      - "8080:80"
+    volumes:
+      - onlyoffice_data:/var/www/onlyoffice/Data
+      - onlyoffice_log:/var/log/onlyoffice
+    restart: unless-stopped
+
 volumes:
   postgres_data:
   acceptance_files:
+  onlyoffice_data:
+  onlyoffice_log:
